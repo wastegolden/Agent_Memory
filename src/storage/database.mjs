@@ -21,8 +21,6 @@ const outcomeSchema = `
 `
 
 const longRevisionSchema = `
-  ALTER TABLE session_roles ADD COLUMN seen_long_rev INTEGER NOT NULL DEFAULT -1;
-  UPDATE session_roles SET seen_long_rev=0 WHERE seen_rev>=0;
   CREATE TABLE long_revisions (scope TEXT PRIMARY KEY, rev INTEGER NOT NULL);
   CREATE TABLE long_events (
     scope TEXT NOT NULL, rev INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -40,7 +38,9 @@ const schema = `
     role TEXT NOT NULL CHECK(role IN ('reader','owner','organizer')),
     scope TEXT NOT NULL,
     seen_rev INTEGER NOT NULL DEFAULT -1,
-    snapshot TEXT NOT NULL DEFAULT '[]'
+    snapshot TEXT NOT NULL DEFAULT '[]',
+    seen_long_rev INTEGER NOT NULL DEFAULT -1,
+    no_capture INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS list_revisions (
     scope TEXT PRIMARY KEY, rev INTEGER NOT NULL
@@ -118,9 +118,9 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
     db.exec(`PRAGMA busy_timeout = ${busyTimeout}`)
     const schemaVersion = db.prepare('PRAGMA user_version')
     const version = schemaVersion.get().user_version
-    if (version === 4) return db
-    if ([1,2,3].includes(version) && readOnly) throw new Error('Open the memory database for writing once to upgrade it')
-    if (![0,1,2,3].includes(version) || readOnly) throw new Error('Unsupported or uninitialized memory database')
+    if (version === 5) return db
+    if ([1,2,3,4].includes(version) && readOnly) throw new Error('Open the memory database for writing once to upgrade it')
+    if (![0,1,2,3,4].includes(version) || readOnly) throw new Error('Unsupported or uninitialized memory database')
     db.exec('PRAGMA journal_mode = WAL; BEGIN IMMEDIATE')
     switch (schemaVersion.get().user_version) {
       case 0:
@@ -128,33 +128,39 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
         initQueue(db)
         installIndex(db)
         db.exec(factIndex)
+        db.exec(outcomeSchema)
+        db.exec(longRevisionSchema)
         break
       case 1:
         migrateV1(db)
         db.exec(factIndex)
-        break
+        // Continue through the later schema upgrades under the same lock.
       case 2:
       case 3:
-        break
+        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='procedure_outcomes'").get()) {
+          db.exec(`ALTER TABLE procedure_outcomes RENAME TO old_outcomes;
+            DROP INDEX IF EXISTS procedure_outcomes_recent;`)
+          db.exec(outcomeSchema)
+          db.exec(`INSERT INTO procedure_outcomes SELECT * FROM old_outcomes;
+            UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='old_outcomes'),0))
+              WHERE name='procedure_outcomes';
+            DROP TABLE old_outcomes;`)
+        } else {
+          db.exec(outcomeSchema)
+        }
+        db.exec(`ALTER TABLE session_roles ADD COLUMN seen_long_rev INTEGER NOT NULL DEFAULT -1;
+          UPDATE session_roles SET seen_long_rev=0 WHERE seen_rev>=0;`)
+        db.exec(longRevisionSchema)
       case 4:
+        db.exec('ALTER TABLE session_roles ADD COLUMN no_capture INTEGER NOT NULL DEFAULT 0')
+        break
+      case 5:
         db.exec('COMMIT')
         return db
       default:
         throw new Error('Unsupported memory database version')
     }
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='procedure_outcomes'").get()) {
-      db.exec(`ALTER TABLE procedure_outcomes RENAME TO old_outcomes;
-        DROP INDEX IF EXISTS procedure_outcomes_recent;`)
-      db.exec(outcomeSchema)
-      db.exec(`INSERT INTO procedure_outcomes SELECT * FROM old_outcomes;
-        UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='old_outcomes'),0))
-          WHERE name='procedure_outcomes';
-        DROP TABLE old_outcomes;`)
-    } else {
-      db.exec(outcomeSchema)
-    }
-    db.exec(longRevisionSchema)
-    db.exec('PRAGMA user_version = 4; COMMIT')
+    db.exec('PRAGMA user_version = 5; COMMIT')
     return db
   } catch (error) {
     db.close()

@@ -86,7 +86,7 @@ export class SQLiteMemoryRetriever {
   }
 }
 
-function visible(record, scope, context, now) {
+export function visible(record, scope, context, now) {
   if (!record || record.deleted || record.scope !== scope) return false
   if (record.kind !== 'fact') return record.kind === 'procedure'
   return (!record.context || record.context === context)
@@ -94,7 +94,7 @@ function visible(record, scope, context, now) {
     && (!record.validUntil || now < Date.parse(record.validUntil))
 }
 
-function publicTitle(record) {
+export function publicTitle(record) {
   // Titles are explicitly published metadata. Never synthesize one from a value or the first line of a body.
   if (isPublicTitle(record.title)) return record.title.trim()
   return record.kind === 'fact' ? '情境事实' : '通用程序'
@@ -139,13 +139,25 @@ export class MemorySearch {
       overview: '当前可见范围内没有匹配的有效证据。', next: '停止重复检索，等待新的来源证据。' }
     const results = []
     for (const record of records.values()) {
-      const handle = randomUUID()
-      if (this.handles.size >= maximumHandles) this.handles.delete(this.handles.keys().next().value)
-      this.handles.set(handle, { sessionId: identity.sessionId, scope: identity.scope,
-        defaultContext: identity.context || '', context, id: record.id, version: record.version })
-      results.push({ title: publicTitle(record), handle })
+      results.push({ title: publicTitle(record), handle: this.#handle(record, identity, context) })
     }
     return { status: 'OK', results }
+  }
+
+  #handle(record, identity, context) {
+    const handle = randomUUID()
+    if (this.handles.size >= maximumHandles) this.handles.delete(this.handles.keys().next().value)
+    this.handles.set(handle, { sessionId: identity.sessionId, scope: identity.scope,
+      defaultContext: identity.context || '', context, id: record.id, version: record.version })
+    return handle
+  }
+
+  promotion(longId, identity) {
+    const context = identity.context || ''
+    const record = this.readRecord(identity.scope, longId)
+    if (!visible(record, identity.scope, context, this.clock())) return null
+    return { longId, kind: record.kind, title: publicTitle(record), version: record.version,
+      handle: this.#handle(record, identity, context) }
   }
 
   #resolve(handle, identity, readRecord = this.readRecord) {

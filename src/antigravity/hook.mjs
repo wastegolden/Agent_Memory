@@ -1,8 +1,9 @@
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { openDatabase, listShort } from '../storage/database.mjs'
 import { captureStop } from '../organizer/queue.mjs'
 import { settings, scopeForSession } from '../organizer/settings.mjs'
-import { session } from './sessions.mjs'
+import { noCaptureMarker, session } from './sessions.mjs'
 
 const inject = text => ({ injectSteps: [{ systemMessage: { systemMessage: text } }] })
 
@@ -95,6 +96,7 @@ function longDiff(db, scope, since, revision) {
 function stop(dbOrFile, config, input, binding) {
   if (binding?.role !== 'organizer' && typeof input.conversationId === 'string' && input.conversationId &&
       typeof input.transcriptPath === 'string' && input.transcriptPath) {
+    if (binding?.no_capture || existsSync(noCaptureMarker(config.databaseFile, input.conversationId))) return {}
     const path = input.transcriptPath.replace(/^~[\\/]/, () => homedir() + '/')
     captureStop(dbOrFile, { sourceSessionId: input.conversationId, authorRole: binding?.role === 'owner' ? 'owner' : 'worker',
       scope: binding?.scope ?? scopeForSession(config, input.workspacePaths ?? [], input.conversationId),

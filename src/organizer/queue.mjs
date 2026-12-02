@@ -59,8 +59,8 @@ function markerDirectory(database) {
 }
 
 function applyCapture(db, {scope, authorRole, sourceSessionId, transcriptPath, identity, size, stamp, unbound}) {
-  const session = db.prepare('SELECT scope,role FROM session_roles WHERE conversationId=?').get(sourceSessionId)
-  if (session && (session.scope !== scope || session.role === 'organizer')) return
+  const session = db.prepare('SELECT scope,role,no_capture FROM session_roles WHERE conversationId=?').get(sourceSessionId)
+  if (session && (session.scope !== scope || session.role === 'organizer' || session.no_capture)) return
   if (unbound) authorRole = 'worker'
   const previous = db.prepare('SELECT * FROM transcript_cursor WHERE scope=? AND sourceSessionId=?')
     .get(scope,sourceSessionId)

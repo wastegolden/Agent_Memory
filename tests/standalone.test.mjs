@@ -8,7 +8,7 @@ import test from 'node:test'
 test('installed production entries start without core, package.json, npm or third-party imports', t => {
   const install = mkdtempSync(join(tmpdir(), 'agent-memory-install-test-'))
   t.after(() => rmSync(install, { recursive: true, force: true }))
-  for (const dir of ['storage', 'retrieval', 'organizer', 'antigravity']) {
+  for (const dir of ['storage', 'retrieval', 'organizer', 'antigravity', 'bridge']) {
     cpSync(new URL('../src/' + dir, import.meta.url), join(install, 'src', dir), { recursive: true })
   }
   // Reject even accidentally resolvable packages in a parent/global installation.
@@ -30,6 +30,9 @@ test('installed production entries start without core, package.json, npm or thir
   const id = 'standalone-reader'
   const [start] = run('antigravity/hook.mjs', JSON.stringify({ conversationId: id, workspacePaths: [install] }))
   assert.match(start.injectSteps[0].systemMessage.systemMessage, /list_rev=0/)
+  assert.deepEqual(run('bridge/register-task-session.mjs', '', {}, '--scope', 'standalone', '--conversation-id', 'task'),
+    [{status: 'OK', scope: 'standalone', conversationId: 'task'}])
+  assert.deepEqual(run('bridge/promotions.mjs', '', {}, '--scope', 'standalone')[0].items, [])
   const requests = [
     { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
     { id: 2, method: 'tools/call', params: { name: 'search', arguments: { text: 'unique-term' },

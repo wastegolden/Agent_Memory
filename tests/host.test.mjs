@@ -137,6 +137,34 @@ function injected(response) {
   return step.systemMessage.systemMessage
 }
 
+test('the first public read attests the owner across a brief writer lock before the first Stop', async t => {
+  const {dir,env} = sandbox(t)
+  const scope = 'brief-lock', conversationId = randomUUID()
+  const config = {...env, MEMORY_SCOPE:scope}
+  const transcriptPath = join(dir, 'first-turn.jsonl')
+  writeFileSync(transcriptPath, userLine(0, 'First-turn evidence'))
+  await hook(config, {conversationId}, 'start')
+  const probe = new URL('./helpers/attestation-probe.mjs', import.meta.url)
+  const server = stdioClient(t, [], {...config, NODE_OPTIONS:'--import=' + probe.href})
+  await server.initialize()
+  const attesting = Promise.withResolvers()
+  server.stderr.on('data', chunk => {
+    if (chunk.includes('attesting-owner')) attesting.resolve()
+  })
+  const locker = openDatabase(join(dir, 'memory.sqlite'))
+  try {
+    locker.exec('BEGIN IMMEDIATE')
+    const first = server.call('short_term_list', {}, meta(conversationId))
+    await Promise.race([attesting.promise, first.then(() => assert.fail('Read completed before the attestation probe'))])
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+    locker.exec('COMMIT')
+    assert.deepEqual((await first).items, [])
+    assert.equal(locker.prepare('SELECT role FROM session_roles WHERE conversationId=?').get(conversationId).role, 'owner')
+    await hook(config, {conversationId, transcriptPath}, 'stop')
+    assert.equal(pullBatch(locker, {scope, consumerId:'organizer'}).events[0].authorRole, 'owner')
+  } finally { locker.close() }
+})
+
 test('PreInvocation summarizes long commits once, folds large or unsafe IDs, and preserves the initial directory', async t => {
   const {dir,env} = sandbox(t)
   const scope = 'hooks'

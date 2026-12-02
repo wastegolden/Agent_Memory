@@ -33,20 +33,21 @@ let initialized = false
 const forbidden = { status: 'FORBIDDEN' }
 
 function publicIdentity(db, id, meta) {
-  const bound = session(db, id)
-  if (!bound || bound.role === 'organizer') return null
-  if (bound.role === 'reader' && !meta['antigravity.google/agent_name'] &&
+  let bound = session(db, id)
+  if (bound?.role === 'reader' && !bound.no_capture && !meta['antigravity.google/agent_name'] &&
       meta['antigravity.google/root_conversation_id'] === id && !meta['antigravity.google/parent_conversation_id']) {
     try {
-      const writable = db === writer ? writer : (attestor ??= openDatabase(config.databaseFile, { busyTimeout: 0 }))
-      if (writable.prepare("UPDATE session_roles SET role='owner' WHERE conversationId=? AND role='reader'").run(id).changes)
-        bound.role = 'owner'
+      const writable = db === writer ? writer : (attestor ??= openDatabase(config.databaseFile, { busyTimeout: 50 }))
+      writable.prepare("UPDATE session_roles SET role='owner' WHERE conversationId=? AND role='reader' AND no_capture=0").run(id)
+      bound = session(writable, id)
     } catch (error) {
       // Reads can proceed while another writer holds the lock.
       if ((error.errcode & 255) !== 5) throw error
     }
   }
-  return { sessionId: id, scope: bound.scope, context: config.context, authorRole: bound.role === 'owner' ? 'owner' : 'worker' }
+  if (!bound || bound.role === 'organizer') return null
+  const owner = bound.role === 'owner' && !bound.no_capture && !meta['antigravity.google/agent_name']
+  return { sessionId: id, scope: bound.scope, context: config.context, authorRole: owner ? 'owner' : 'worker' }
 }
 
 function call(tool, args, meta) {
@@ -104,8 +105,13 @@ function call(tool, args, meta) {
     case 'short_term_read': {
       const item = readShort(reader, identity.scope, args.id)
       if (!item) return { status: 'NOT_FOUND' }
-      return { id: item.id, title: item.title, status: item.status, updatedAt: item.updatedAt, body: item.body,
+      const result = { id: item.id, title: item.title, status: item.status, updatedAt: item.updatedAt, body: item.body,
         sources: item.sources.map(source => ({ kind: 'event', id: source.id })) }
+      if (item.status === 'promoted' && item.promotedTo) {
+        const target = search.promotion(item.promotedTo, identity)
+        if (target) result.promotedTo = target
+      }
+      return result
     }
     case 'search':
       return search.search(args, identity)

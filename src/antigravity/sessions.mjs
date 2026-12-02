@@ -1,3 +1,11 @@
+import { createHash } from 'node:crypto'
+import { basename, dirname, join } from 'node:path'
+
+export function noCaptureMarker(databaseFile, conversationId) {
+  return join(dirname(databaseFile), 'no-capture', basename(databaseFile),
+    createHash('sha256').update(conversationId).digest('hex'))
+}
+
 export function session(db, id) {
   return db.prepare('SELECT * FROM session_roles WHERE conversationId=?').get(id)
 }
@@ -15,6 +23,7 @@ export function organizerSession(db, meta) {
   try {
     const bound = session(db, parent)
     const child = session(db, id)
+    if (bound?.no_capture || child?.no_capture) return null
     const parentConfirmed = bound?.role === 'owner' || (bound?.role === 'reader' && rootId === parent)
     const alreadyBound = child?.role === 'organizer' && child.scope === bound?.scope
     if (!parentConfirmed || (child && child.role !== 'reader' && !alreadyBound)) return null

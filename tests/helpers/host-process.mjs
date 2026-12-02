@@ -82,6 +82,7 @@ export function stdioClient(t, args, env) {
     }
   }
   return {
+    stderr: child.stderr,
     request,
     async initialize() {
       const { result } = await request('initialize', {

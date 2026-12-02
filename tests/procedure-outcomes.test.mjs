@@ -18,10 +18,11 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
     const {dir} = sandbox(t)
     const file = join(dir, 'memory.sqlite')
     const db = openDatabase(file)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5)
     db.exec(`DROP TABLE procedure_outcomes; DROP TABLE long_revisions; DROP TABLE long_events;
       DROP INDEX procedures_by_scope; DROP INDEX procedure_history_by_scope;
       ALTER TABLE session_roles DROP COLUMN seen_long_rev;
+      ALTER TABLE session_roles DROP COLUMN no_capture;
       INSERT INTO session_roles VALUES ('root','owner','release',8,'[]'),('new','reader','release',-1,'[]');
       INSERT INTO list_revisions VALUES ('release', 8);
       PRAGMA user_version=${legacyVersion}`)
@@ -38,7 +39,7 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
     assert.throws(() => openDatabase(file, {readOnly: true}), /upgrade/)
     const upgraded = openDatabase(file)
     onExit(t, () => upgraded.close())
-    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 4)
+    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 5)
     assert.equal(upgraded.prepare('SELECT rev FROM list_revisions WHERE scope=?').get(scope).rev, 8)
     assert.deepEqual(upgraded.prepare('SELECT * FROM procedure_outcomes ORDER BY id').all(), outcomes)
     assert.deepEqual(upgraded.prepare('SELECT seen_rev,seen_long_rev FROM session_roles ORDER BY conversationId').all()
@@ -51,6 +52,33 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
       .filter(row => row.key).map(row => [row.name, row.desc]), [['scope', 0], ['procedure_id', 0], ['id', 1]])
   })
 }
+
+test('v4 read-only requires an upgrade; a writer only adds no_capture and keeps existing data', t => {
+  const {dir} = sandbox(t)
+  const file = join(dir, 'memory.sqlite')
+  const db = openDatabase(file)
+  const freshColumns = db.prepare('PRAGMA table_info(session_roles)').all()
+  db.exec(`ALTER TABLE session_roles DROP COLUMN no_capture;
+    INSERT INTO session_roles VALUES ('root','owner','release',8,'[]',4);
+    INSERT INTO long_revisions VALUES ('release',4);
+    PRAGMA user_version=4`)
+  recordProcedureOutcome(db, {scope, procedureId:'task', procedureVersion:1, status:'ok', authorRole:'owner', sessionId:'root'})
+  const outcome = db.prepare('SELECT * FROM procedure_outcomes').get()
+  const schemaVersion = db.prepare('PRAGMA schema_version').get().schema_version
+  db.close()
+  assert.throws(() => openDatabase(file, {readOnly:true}), {message:'Open the memory database for writing once to upgrade it'})
+  const upgrade = openDatabase(file)
+  assert.equal(upgrade.prepare('PRAGMA schema_version').get().schema_version, schemaVersion + 1)
+  upgrade.close()
+  const reader = openDatabase(file, {readOnly:true})
+  onExit(t, () => reader.close())
+  assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 5)
+  assert.deepEqual(reader.prepare('PRAGMA table_info(session_roles)').all(), freshColumns)
+  assert.deepEqual({...reader.prepare('SELECT * FROM session_roles').get()},
+    {conversationId:'root', role:'owner', scope, seen_rev:8, snapshot:'[]', seen_long_rev:4, no_capture:0})
+  assert.equal(reader.prepare('SELECT rev FROM long_revisions').get().rev, 4)
+  assert.deepEqual(reader.prepare('SELECT * FROM procedure_outcomes').get(), outcome)
+})
 
 test('outward step markers use sorted, unique, 1-based indices into the string steps', () => {
   const parse = data => parseProposal({scope, batchId: 'b', proposalId: 'p',
