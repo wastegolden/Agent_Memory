@@ -5,7 +5,7 @@ import { CommitService } from '../storage/commit.mjs'
 import { MemorySearch } from '../retrieval/index.mjs'
 import { pullForOrganizer } from '../organizer/contract.mjs'
 import { settings } from '../organizer/settings.mjs'
-import { organizerSession, session } from './sessions.mjs'
+import { agentNameOf, organizerSession, session } from './sessions.mjs'
 
 const string = { type: 'string', minLength: 1 }
 const schema = (properties = {}, required = Object.keys(properties)) =>
@@ -34,7 +34,7 @@ const forbidden = { status: 'FORBIDDEN' }
 
 function publicIdentity(db, id, meta) {
   let bound = session(db, id)
-  if (bound?.role === 'reader' && !bound.no_capture && !meta['antigravity.google/agent_name'] &&
+  if (bound?.role === 'reader' && !bound.no_capture && !agentNameOf(meta) &&
       meta['antigravity.google/root_conversation_id'] === id && !meta['antigravity.google/parent_conversation_id']) {
     try {
       const writable = db === writer ? writer : (attestor ??= openDatabase(config.databaseFile, { busyTimeout: 50 }))
@@ -46,7 +46,7 @@ function publicIdentity(db, id, meta) {
     }
   }
   if (!bound || bound.role === 'organizer') return null
-  const owner = bound.role === 'owner' && !bound.no_capture && !meta['antigravity.google/agent_name']
+  const owner = bound.role === 'owner' && !bound.no_capture && !agentNameOf(meta)
   return { sessionId: id, scope: bound.scope, context: config.context, authorRole: owner ? 'owner' : 'worker' }
 }
 
@@ -54,7 +54,7 @@ function call(tool, args, meta) {
   const id = meta?.['antigravity.google/conversation_id']
   if (typeof id !== 'string' || !id) return forbidden
   const organizes = tool.name.startsWith('organizer_')
-  const agentName = meta['antigravity.google/agent_name']
+  const agentName = agentNameOf(meta)
   if (organizes ? (config.mode !== 'subagent' || agentName !== 'memory-organizer') : agentName === 'memory-organizer')
     return forbidden
   const shape = tool.inputSchema

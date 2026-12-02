@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+
+const safeId = value => typeof value === 'string' && value.length > 0 && !/[/\\]|\.\./.test(value) && basename(value) === value
 
 export function noCaptureMarker(databaseFile, conversationId) {
   return join(dirname(databaseFile), 'no-capture', basename(databaseFile),
@@ -10,6 +13,25 @@ export function session(db, id) {
   return db.prepare('SELECT * FROM session_roles WHERE conversationId=?').get(id)
 }
 
+export function agentNameOf(meta) {
+  const direct = meta?.['antigravity.google/agent_name']
+  if (typeof direct === 'string' && direct) return direct
+  const id = meta?.['antigravity.google/conversation_id']
+  const parent = meta?.['antigravity.google/parent_conversation_id'] || meta?.['antigravity.google/root_conversation_id']
+  const artifactsDir = meta?.['antigravity.google/artifacts_dir']
+  if (!safeId(id) || !safeId(parent) || id === parent || typeof artifactsDir !== 'string' || !artifactsDir) return undefined
+  if (basename(artifactsDir) !== id) return undefined
+  try {
+    const file = join(dirname(artifactsDir), parent, '.system_generated', 'subagents', id + '.json')
+    const data = JSON.parse(readFileSync(file, 'utf8'))
+    if (data?.conversationId !== id) return undefined
+    const name = data?.subagentDescriptor?.typeName
+    return typeof name === 'string' && name ? name : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // Authority comes from the host's per-call metadata, outside the model's tool arguments.
 export function organizerSession(db, meta) {
   const id = meta?.['antigravity.google/conversation_id']
@@ -18,7 +40,7 @@ export function organizerSession(db, meta) {
   const parent = parentId || rootId
   if (typeof id !== 'string' || !id || typeof parent !== 'string' || !parent || id === parent ||
       (rootId && rootId !== parent) ||
-      meta['antigravity.google/agent_name'] !== 'memory-organizer') return null
+      agentNameOf(meta) !== 'memory-organizer') return null
   db.exec('BEGIN IMMEDIATE')
   try {
     const bound = session(db, parent)

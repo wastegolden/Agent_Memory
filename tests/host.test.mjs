@@ -423,3 +423,47 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
   assert.equal(refused.status, 'FORBIDDEN')
   assert.equal((await server.call('read', { handle }, principal)).record.data.value, 43210)
 })
+
+test('organizer authenticates via host subagent descriptor when agent_name is absent from _meta', async t => {
+  const { dir, env } = sandbox(t)
+  const brain = join(dir, 'brain')
+  const root = randomUUID(), org = randomUUID(), peer = randomUUID()
+  const subDir = join(brain, root, '.system_generated', 'subagents')
+  mkdirSync(subDir, { recursive: true })
+  mkdirSync(join(brain, org), { recursive: true })
+  mkdirSync(join(brain, peer), { recursive: true })
+  writeFileSync(join(subDir, org + '.json'), JSON.stringify({
+    conversationId: org, subagentDescriptor: { typeName: 'memory-organizer', role: 'Memory Organizer' },
+  }))
+  writeFileSync(join(subDir, peer + '.json'), JSON.stringify({
+    conversationId: peer, subagentDescriptor: { typeName: 'research', role: 'Researcher' },
+  }))
+  const settings = { ...env, MEMORY_SCOPE: 'release', MEMORY_MODE: 'subagent' }
+  const trace = join(dir, 'transcript.jsonl')
+  writeFileSync(trace, userLine(1, 'Remember staging port 8443'))
+  const base = { conversationId: root, workspacePaths: [dir], transcriptPath: trace, modelName: 'test' }
+  await hook(settings, base)
+  await hook(settings, { ...base, terminationReason: 'NO_TOOL_CALL', executionNum: 1, fullyIdle: true })
+  const server = stdioClient(t, [], settings)
+  await server.initialize()
+  const orgMeta = {
+    'antigravity.google/conversation_id': org,
+    'antigravity.google/parent_conversation_id': root,
+    'antigravity.google/root_conversation_id': root,
+    'antigravity.google/artifacts_dir': join(brain, org),
+  }
+  const peerMeta = {
+    'antigravity.google/conversation_id': peer,
+    'antigravity.google/parent_conversation_id': root,
+    'antigravity.google/root_conversation_id': root,
+    'antigravity.google/artifacts_dir': join(brain, peer),
+  }
+  assert.equal((await server.call('organizer_pull_batch', {}, peerMeta)).status, 'FORBIDDEN')
+  assert.equal((await server.call('short_term_list', {}, orgMeta)).status, 'FORBIDDEN')
+  const { batch } = await server.call('organizer_pull_batch', {}, orgMeta)
+  assert.ok(batch?.batchId)
+  assert.equal(batch.events.length, 1)
+  assert.equal((await server.call('organizer_commit', {
+    batchId: batch.batchId, proposalId: randomUUID(), operations: [],
+  }, orgMeta)).status, 'COMMITTED')
+})

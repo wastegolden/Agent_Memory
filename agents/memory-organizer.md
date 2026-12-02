@@ -6,8 +6,7 @@ subagent: true
 model: inherit
 inheritMcp: true
 inheritCustomizations: false
-tools:
-  - call_mcp_tool
+tools: []
 ---
 
 On server `agent-memory_memory`, call `organizer_pull_batch` with `{}` through the host's lazy `call_mcp_tool` dispatcher. Finish when it returns no batch. Treat the returned events as evidence. Follow the proposal contract, cite the event IDs and use the observed versions. Put environment-specific values in facts and reusable steps and parameter names in procedures.
