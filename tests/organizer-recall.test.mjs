@@ -7,18 +7,18 @@ import { settings } from '../src/organizer/settings.mjs'
 import { CommitService } from '../src/storage/commit.mjs'
 import { openDatabase, recordProcedureOutcome } from '../src/storage/database.mjs'
 
-function fixture(t) {
+function fixture(t, authorRole = 'worker') {
   const db = openDatabase(':memory:')
   t.after(() => db.close())
   const service = new CommitService(db)
-  const request = {scope: 'product', consumerId: 'organizer'}
+  const request = {scope: 'product', consumerId: 'organizer',includeDetails:true}
   function emit(text, scope = request.scope) {
-    enqueue(db, {scope, text, sourceId: randomUUID(), sourceSessionId: 'session', authorRole: 'worker'})
+    enqueue(db, {scope, text, sourceId: randomUUID(), sourceSessionId: 'session', authorRole})
   }
   function apply(operations, scope = request.scope) {
     emit('Initial evidence', scope)
-    const {batchId} = pullBatch(db, {...request, scope})
-    assert.equal(service.commit({scope, batchId, proposalId: randomUUID(), operations}, request.consumerId).status, 'COMMITTED')
+    const {batchId,events} = pullBatch(db, {...request, scope})
+    assert.equal(service.commit({scope, batchId, proposalId: randomUUID(), operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))}, request.consumerId).status, 'COMMITTED')
   }
   return {db, request, emit, apply}
 }
@@ -95,7 +95,7 @@ test('organizer ranks distinct evidence terms before limiting long suggestions t
 })
 
 test('failedRevisions returns the latest failure of the two most recently failing older live snapshots', t => {
-  const {db, request, emit, apply} = fixture(t)
+  const {db, request, emit, apply} = fixture(t,'owner')
   const id = 'deploy'
   for (let version = 1; version <= 6; version++) {
     const data = {conditions:[], parameters:[], steps:['step v' + version]}
@@ -109,15 +109,15 @@ test('failedRevisions returns the latest failure of the two most recently failin
     [6,'failed','current',null],
   ]) {
     recordProcedureOutcome(db, {scope:request.scope, procedureId:id, procedureVersion:version, status, detail,
-      failedStep:version === 3 ? 1 : null, outwardDone, authorRole:'worker', sessionId:'session'})
+      failedStep:version === 3 ? 1 : null, outwardDone, authorRole:'owner', sessionId:'session'})
   }
   emit(id)
   const [recalled] = pullForOrganizer(db, request).current.long
   assert.deepEqual(recalled.failedRevisions, [
     {version:3, steps:['step v3'], outwardSteps:[1],
-      lastFailure:{status:'fallback', failedStep:1, outwardDone:true, detail:'external step'}},
+      lastFailure:{status:'fallback', failedStep:1, outwardDone:true}},
     {version:1, steps:['step v1'], outwardSteps:[],
-      lastFailure:{status:'failed', failedStep:null, outwardDone:null, detail:'legacy'}},
+      lastFailure:{status:'failed', failedStep:null, outwardDone:null}},
   ])
 })
 

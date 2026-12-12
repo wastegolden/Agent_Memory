@@ -67,10 +67,10 @@ test('capacity rejection keeps the original lease available for immediate amendm
   post('owner', 'fill')
   const fill = pull()
   assert.equal(service.commit({ scope, batchId: fill.batchId, proposalId: 'fill',
-    operations: Array.from({ length: 15 }, (_, i) => short('open-' + i)) }, consumerId).status, 'COMMITTED')
+    operations: Array.from({ length: 15 }, (_, i) => ({...short('open-' + i),sourceIds:[fill.events[0].id]})) }, consumerId).status, 'COMMITTED')
   post('worker', 'blocked')
-  const { batchId } = pull()
-  const proposal = { scope, batchId, proposalId: 'blocked', operations: [short('new-item')] }
+  const { batchId,events } = pull()
+  const proposal = { scope, batchId, proposalId: 'blocked', operations: [{...short('new-item'),sourceIds:[events[0].id]}] }
   assert.equal(service.commit(proposal, consumerId).status, 'CAPACITY_REACHED')
   assert.equal(pull().batchId, batchId)
   assert.equal(service.commit({ ...proposal, operations: [] }, consumerId).status, 'COMMITTED')
@@ -82,7 +82,7 @@ test('daemon defers forbidden worker evidence, commits later owner evidence, and
   post('owner', 'seed')
   const seed = pull()
   assert.equal(service.commit({ scope, batchId: seed.batchId, proposalId: 'seed',
-    operations: [short('protected')] }, consumerId).status, 'COMMITTED')
+    operations: [{...short('protected'),sourceIds:[seed.events[0].id]}] }, consumerId).status, 'COMMITTED')
   post('worker', 'blocked')
   post('owner', 'permitted')
   const inputs = []
@@ -94,7 +94,7 @@ test('daemon defers forbidden worker evidence, commits later owner evidence, and
     inputs.push(input)
     const op = input.events[0].sourceId === 'blocked' ? short('protected', 1) : short('published')
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ operations: [op] }) } }] }))
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ operations: [{...op,sourceIds:[input.events[0].id]}] }) } }] }))
   })
   api.listen(0, 'localhost')
   await once(api, 'listening')

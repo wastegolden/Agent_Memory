@@ -3,8 +3,9 @@ export const normalizeTerm = text => text.normalize('NFKC').toLowerCase().trim()
 let words
 export function tokenize(text) {
   words ??= new Intl.Segmenter('zh', { granularity: 'word' })
-  return [...new Set(Array.from(words.segment(normalizeTerm(text)))
-    .filter(word => word.isWordLike).map(word => word.segment))]
+  const tokens = new Set()
+  for (const word of words.segment(normalizeTerm(text))) if (word.isWordLike) tokens.add(word.segment)
+  return [...tokens]
 }
 
 // Public labels may name routes, package scopes and technical parameters.

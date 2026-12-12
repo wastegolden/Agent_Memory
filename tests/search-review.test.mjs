@@ -98,7 +98,7 @@ test('strict hits take precedence and partial hits rank by distinct matched term
   assert.equal(query().status, 'REFINE_QUERY')
   putTitle('f', 'gamma beta alpha')
   putTitle('z', text)
-  assert.deepEqual(query().results.map(hit => hit.title), [text, 'gamma beta alpha'])
+  assert.deepEqual(query().results.map(hit => hit.title), [text, 'gamma beta alpha', 'beta gamma', 'alpha beta'])
 })
 
 test('partial search counts only current visible records before applying the four-hit threshold', t => {

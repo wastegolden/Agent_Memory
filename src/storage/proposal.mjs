@@ -1,7 +1,12 @@
 import { isDeepStrictEqual } from 'node:util'
 import { isPublicTitle } from '../retrieval/terms.mjs'
 
-export class CommitError extends Error {}
+export class CommitError extends Error {
+  constructor(code, path) {
+    super(code)
+    this.path = path
+  }
+}
 
 function check(condition) {
   if (!condition) throw new CommitError('INVALID_PROPOSAL')
@@ -87,5 +92,12 @@ function operation(raw) {
 export function parseProposal(raw) {
   check(keys(raw, ['scope','batchId','proposalId','operations']) &&
     [raw.scope,raw.batchId,raw.proposalId].every(nonempty) && Array.isArray(raw.operations))
-  return {scope: raw.scope, batchId: raw.batchId, proposalId: raw.proposalId, operations: raw.operations.map(operation)}
+  const operations = raw.operations.map((rawOp, index) => {
+    try { return operation(rawOp) }
+    catch (error) {
+      if (error instanceof CommitError) error.opIndex = index
+      throw error
+    }
+  })
+  return {scope: raw.scope, batchId: raw.batchId, proposalId: raw.proposalId, operations}
 }

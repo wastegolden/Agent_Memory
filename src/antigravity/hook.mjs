@@ -4,22 +4,36 @@ import { openDatabase, listShort } from '../storage/database.mjs'
 import { captureStop } from '../organizer/queue.mjs'
 import { settings, scopeForSession } from '../organizer/settings.mjs'
 import { noCaptureMarker, session } from './sessions.mjs'
+import { publicId, LOCAL } from '../storage/policy.mjs'
 
 const inject = text => ({ injectSteps: [{ systemMessage: { systemMessage: text } }] })
 
 function handleHook(db, config, input, event) {
   const id = input.conversationId
   if (typeof id !== 'string' || !id) return {}
+  if (input.agentName === 'memory-organizer' || input.subagentDescriptor?.typeName === 'memory-organizer') return {}
   let current = session(db, id)
-  if (event === 'stop') return stop(db, config, input, current)
+  // Standard hooks do not guarantee a root ID. A trusted launcher may pin one
+  // for the process. Never infer ownership from the absence of a parent.
+  const root = input.rootConversationId ?? process.env.MEMORY_ROOT_CONVERSATION_ID
+  const attested = root === id && !input.parentConversationId && !input.agentName && !input.subagentDescriptor &&
+    !current?.no_capture && !existsSync(noCaptureMarker(config.databaseFile,id))
+  if (event === 'stop' && !attested) return stop(db, config, input, current)
   if (!current) {
     // A first SessionStart may have collided with database initialization or a writer.
     // The next PreInvocation can register and deliver the initial list exactly once.
     const scope = scopeForSession(config, input.workspacePaths ?? [], id)
-    db.prepare("INSERT OR IGNORE INTO session_roles (conversationId,role,scope) VALUES (?,'reader',?)").run(id, scope)
+    db.prepare('INSERT OR IGNORE INTO session_roles (conversationId,role,scope) VALUES (?,?,?)')
+      .run(id,attested ? 'owner' : 'reader',scope)
     current = session(db, id)
   }
+  if (attested && current.role === 'reader') {
+    db.prepare("UPDATE session_roles SET role='owner' WHERE conversationId=? AND no_capture=0 AND role='reader'").run(id)
+    current = session(db,id)
+  }
+  if (event === 'stop') return stop(db, config, input, current)
   if (current.role === 'organizer' || (event === 'start' && current.seen_rev >= 0)) return {}
+  const resume = input.compacted === true || input.resumed === true
   // Both revision counters, the directory and its change log share one read snapshot.
   db.exec('BEGIN')
   const {list_rev, long_rev} = db.prepare(`SELECT
@@ -27,22 +41,22 @@ function handleHook(db, config, input, event) {
     coalesce((SELECT rev FROM long_revisions WHERE scope=?),0) AS long_rev`).get(current.scope, current.scope)
   if (list_rev === current.seen_rev && long_rev === current.seen_long_rev) {
     db.exec('COMMIT')
-    return {}
+    return resume ? inject('Memory resumed. Refresh short_term_list and re-read applicable procedures before acting.') : {}
   }
   const initial = current.seen_rev < 0
-  const items = list_rev !== current.seen_rev ? listShort(db, current.scope).items : null
+  const items = list_rev !== current.seen_rev ? listShort(db,current.scope,config.destination).items
+    .filter(row => publicId(row.id)).map(({id,status,updatedAt}) => ({id,status,updatedAt})) : null
   const messages = []
   if (initial) {
-    const rows = items.map(row => [row.id, row.title, row.status, row.updatedAt].map(x => JSON.stringify(x)).join(' | '))
-    messages.push(['Short-term memory (list_rev=' + list_rev + ', organizer=' + config.mode + ')',
-      'id | title | status | updatedAt', ...rows].join('\n'))
+    messages.push('Short-term memory (list_rev=' + list_rev + ', organizer=' + config.mode + '). Use short_term_list for details.')
   } else {
     if (items) {
-      const summary = shortDiff(items, current.snapshot, list_rev)
+      const summary = shortDiff(items,current.snapshot,list_rev)
       if (summary) messages.push(summary)
     }
     if (long_rev > current.seen_long_rev) {
-      messages.push(longDiff(db, current.scope, current.seen_long_rev, long_rev))
+      const summary = longDiff(db,current.scope,current.seen_long_rev,long_rev,config.destination)
+      if (summary) messages.push(summary)
     }
   }
   const won = db.prepare(`UPDATE session_roles SET seen_rev=?,snapshot=?,seen_long_rev=?
@@ -53,35 +67,33 @@ function handleHook(db, config, input, event) {
 }
 
 function shortDiff(items, snapshot, list_rev) {
-  const previous = new Map(JSON.parse(snapshot).map(item => [item.id, item]))
+  const previous = new Map(JSON.parse(snapshot).filter(item => publicId(item.id)).map(item => [item.id,item]))
   const diff = []
   for (const item of items) {
     const old = previous.get(item.id)
-    if (!old) diff.push('+ ' + JSON.stringify(item.id) + ' ' + JSON.stringify(item.title))
-    else if (old.title !== item.title || old.status !== item.status || old.updatedAt !== item.updatedAt)
-      diff.push('~ ' + JSON.stringify(item.id) + ' ' + JSON.stringify(item.title) + ' ' + JSON.stringify(item.status))
+    if (!old) diff.push('+')
+    else if (old.status !== item.status || old.updatedAt !== item.updatedAt) diff.push('~')
     previous.delete(item.id)
   }
-  for (const key of previous.keys()) diff.push('- ' + JSON.stringify(key))
+  for (const key of previous.keys()) diff.push('-')
   if (!diff.length) return ''
-  let summary = diff.join(' / ')
-  if (summary.length > 220) {
-    summary = ['+', '~', '-'].map(mark => mark + diff.filter(entry => entry.startsWith(mark)).length).join(' / ')
-      + ' (short_term_list)'
-  }
+  const summary = ['+', '~', '-'].map(mark => mark + diff.filter(entry => entry === mark).length).join(' / ')
+    + ' (short_term_list)'
   return 'Memory list_rev=' + list_rev + ' ' + summary
 }
 
-function longDiff(db, scope, since, revision) {
+function longDiff(db, scope, since, revision, destination) {
   const prefix = 'Long memory rev=' + revision + ': '
   const counts = {'+': 0, '~': 0, '-': 0}
   let summary = ''
-  const events = db.prepare(`SELECT kind,id,action,from_version,to_version FROM long_events
-    WHERE scope=? AND rev>? AND rev<=? ORDER BY rev,seq`).iterate(scope, since, revision)
-  for (const {kind,id,action,from_version,to_version} of events) {
+  const events = db.prepare(`SELECT e.kind,e.id,e.action,e.from_version,e.to_version,r.author_role FROM long_events e
+    LEFT JOIN long_records r USING(scope,id) WHERE e.scope=? AND e.rev>? AND e.rev<=?
+    AND ((r.purposes & ?)<>0 OR (?=1 AND e.id LIKE '#%')) AND (r.valid_from IS NULL OR r.valid_from<=?)
+    ORDER BY e.rev,e.seq`).iterate(scope,since,revision,destination,Number(destination===LOCAL),new Date().toISOString())
+  for (const {kind,id,action,from_version,to_version,author_role} of events) {
     counts[action]++
     if (summary === null) continue
-    if (id.startsWith('#')) {
+    if (!publicId(id) || author_role !== 'owner') {
       summary = null
       continue
     }
@@ -90,7 +102,7 @@ function longDiff(db, scope, since, revision) {
     if (action === '~') summary += '(v' + from_version + '->v' + to_version + ')'
     if (prefix.length + summary.length > 220) summary = null
   }
-  return prefix + (summary ?? Object.entries(counts).map(([action,n]) => action + n).join(' / '))
+  return summary === '' ? '' : prefix + (summary ?? Object.entries(counts).map(([action,n]) => action + n).join(' / '))
 }
 
 function stop(dbOrFile, config, input, binding) {
@@ -98,9 +110,11 @@ function stop(dbOrFile, config, input, binding) {
       typeof input.transcriptPath === 'string' && input.transcriptPath) {
     if (binding?.no_capture || existsSync(noCaptureMarker(config.databaseFile, input.conversationId))) return {}
     const path = input.transcriptPath.replace(/^~[\\/]/, () => homedir() + '/')
-    captureStop(dbOrFile, { sourceSessionId: input.conversationId, authorRole: binding?.role === 'owner' ? 'owner' : 'worker',
+    const owner = binding?.role === 'owner' && !input.parentConversationId && !input.agentName && !input.subagentDescriptor &&
+      (!input.rootConversationId || input.rootConversationId === input.conversationId)
+    captureStop(dbOrFile, { sourceSessionId:input.conversationId, authorRole:owner ? 'owner' : 'worker',
       scope: binding?.scope ?? scopeForSession(config, input.workspacePaths ?? [], input.conversationId),
-      transcriptPath: path, unbound: !binding })
+      transcriptPath:path,unbound:!binding,purposes:binding?.scope === config.scope ? config.purposes : LOCAL })
   }
   return {}
 }

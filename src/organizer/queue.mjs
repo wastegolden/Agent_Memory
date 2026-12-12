@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync,
   readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { LOCAL, allPurposes, restrictPurposes } from '../storage/policy.mjs'
 
 const authors = ['owner', 'worker', 'external']
 
@@ -12,6 +13,8 @@ export function initQueue(db) {
       sourceSessionId TEXT NOT NULL, sourceId TEXT NOT NULL, text TEXT NOT NULL,
       batchId TEXT, consumerId TEXT, leaseUntil INTEGER, done INTEGER NOT NULL DEFAULT 0,
       retry_after INTEGER NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0,
+      origin_kind TEXT NOT NULL DEFAULT 'unknown',quotes TEXT NOT NULL DEFAULT '[]',queued_at TEXT,
+      observed_at TEXT,purposes INTEGER NOT NULL DEFAULT 1,
       UNIQUE(scope,sourceSessionId,sourceId)
     );
     CREATE INDEX IF NOT EXISTS queue_pending ON memory_queue(scope,done,id);
@@ -24,7 +27,7 @@ export function initQueue(db) {
     );
     CREATE TABLE IF NOT EXISTS transcript_ranges (
       scope TEXT NOT NULL, sourceSessionId TEXT NOT NULL, generation TEXT NOT NULL,
-      endByte INTEGER NOT NULL, authorRole TEXT NOT NULL,
+      endByte INTEGER NOT NULL, authorRole TEXT NOT NULL, purposes INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY(scope,sourceSessionId,generation,endByte)
     );`)
 }
@@ -41,12 +44,18 @@ function transaction(db, action) {
   }
 }
 
-export function enqueue(db, {scope, authorRole, sourceSessionId, sourceId, text}) {
+export function enqueue(db, {scope, authorRole, sourceSessionId, sourceId, text,
+  originKind = 'unknown', observedAt = null, quotes = [], purposes = LOCAL}) {
   if (![scope, sourceSessionId, sourceId, text].every(v => typeof v === 'string' && v.trim()) ||
-      !authors.includes(authorRole)) throw new Error('Invalid source event')
-  db.prepare(`INSERT INTO memory_queue(scope,authorRole,sourceSessionId,sourceId,text)
-    VALUES(?,?,?,?,?) ON CONFLICT(scope,sourceSessionId,sourceId) DO NOTHING`)
-    .run(scope, authorRole, sourceSessionId, sourceId, text)
+      !authors.includes(authorRole) || !['unknown','user_input','model_output'].includes(originKind) ||
+      !Number.isInteger(purposes) || !(purposes & LOCAL) || purposes < 1 || purposes > allPurposes ||
+      !Array.isArray(quotes) || !quotes.every(q => typeof q === 'string')) throw new Error('Invalid source event')
+  if (originKind === 'model_output' && authorRole === 'owner') authorRole = 'worker'
+  purposes = restrictPurposes(purposes,[text,...quotes].join('\n'))
+  db.prepare(`INSERT INTO memory_queue(scope,authorRole,sourceSessionId,sourceId,text,origin_kind,observed_at,quotes,queued_at,purposes)
+    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,sourceSessionId,sourceId) DO NOTHING`)
+    .run(scope, authorRole, sourceSessionId, sourceId, text, originKind,
+      observedAt == null ? null : new Date(observedAt).toISOString(), JSON.stringify(quotes),new Date().toISOString(),purposes)
   return db.prepare('SELECT id FROM memory_queue WHERE scope=? AND sourceSessionId=? AND sourceId=?')
     .get(scope, sourceSessionId, sourceId).id
 }
@@ -58,7 +67,7 @@ function markerDirectory(database) {
   return file && join(dirname(file), 'pending-stops', basename(file))
 }
 
-function applyCapture(db, {scope, authorRole, sourceSessionId, transcriptPath, identity, size, stamp, unbound}) {
+function applyCapture(db, {scope, authorRole, sourceSessionId, transcriptPath, identity, size, stamp, unbound, purposes = LOCAL}) {
   const session = db.prepare('SELECT scope,role,no_capture FROM session_roles WHERE conversationId=?').get(sourceSessionId)
   if (session && (session.scope !== scope || session.role === 'organizer' || session.no_capture)) return
   if (unbound) authorRole = 'worker'
@@ -77,8 +86,8 @@ function applyCapture(db, {scope, authorRole, sourceSessionId, transcriptPath, i
     // A concurrent drain may already have published (& acknowledged) a later
     // boundary. A replay must never rewind its byte cursor.
     if (sameFile && size > previous.consumed && size < previous.captured)
-      db.prepare('INSERT OR IGNORE INTO transcript_ranges VALUES(?,?,?,?,?)')
-        .run(scope,sourceSessionId,previous.generation,size,authorRole)
+      db.prepare('INSERT OR IGNORE INTO transcript_ranges VALUES(?,?,?,?,?,?)')
+        .run(scope,sourceSessionId,previous.generation,size,authorRole,purposes)
     return
   }
   const same = sameFile && size >= previous.captured
@@ -92,18 +101,18 @@ function applyCapture(db, {scope, authorRole, sourceSessionId, transcriptPath, i
     captured=excluded.captured,consumed=excluded.consumed,stamp=excluded.stamp`)
     .run(scope,sourceSessionId,transcriptPath,generation,identity,size,same ? previous.consumed : 0,
       same && previous.stamp > stamp ? previous.stamp : stamp)
-  if (size) db.prepare('INSERT INTO transcript_ranges VALUES(?,?,?,?,?)')
-    .run(scope,sourceSessionId,generation,size,authorRole)
+  if (size) db.prepare('INSERT INTO transcript_ranges VALUES(?,?,?,?,?,?)')
+    .run(scope,sourceSessionId,generation,size,authorRole,purposes)
 }
 
 // The last Stop must survive a competing SQLite writer even if the host exits.
 // Publish only its exact byte boundary. Consumers parse transcript bodies later.
-export function captureStop(database, {scope, authorRole, sourceSessionId, transcriptPath, unbound = false}) {
+export function captureStop(database, {scope, authorRole, sourceSessionId, transcriptPath, unbound = false, purposes = LOCAL}) {
   if (!authors.includes(authorRole)) throw new Error('Invalid transcript author')
   const stat = statSync(transcriptPath, {throwIfNoEntry: false, bigint: true})
   if (!stat?.isFile()) return
   const stamp = Date.now() + '-' + process.hrtime.bigint().toString().padStart(21,'0')
-  const marker = {scope,authorRole,sourceSessionId,transcriptPath,unbound,identity:fileId(stat),size:Number(stat.size),stamp}
+  const marker = {scope,authorRole,sourceSessionId,transcriptPath,unbound,purposes,identity:fileId(stat),size:Number(stat.size),stamp}
   const directory = markerDirectory(database)
   if (!directory) return transaction(database, () => applyCapture(database,marker))
   mkdirSync(directory, {recursive:true,mode:0o700})
@@ -112,7 +121,7 @@ export function captureStop(database, {scope, authorRole, sourceSessionId, trans
   renameSync(path + '.tmp',path + '.json')
 }
 
-function drainCaptures(db) {
+function drainCaptures(db, target, captured) {
   const directory = markerDirectory(db)
   if (!directory) return
   let names
@@ -131,12 +140,14 @@ function drainCaptures(db) {
           ![marker.scope,marker.sourceSessionId,marker.transcriptPath,marker.identity,marker.stamp]
             .every(value => typeof value === 'string' && value.trim() && !value.includes('\0')) ||
           !Number.isSafeInteger(marker.size) || marker.size < 0 ||
+          (marker.purposes !== undefined && (!Number.isInteger(marker.purposes) || !(marker.purposes & LOCAL) ||
+            marker.purposes < 1 || marker.purposes > allPurposes)) ||
           (marker.unbound !== undefined && typeof marker.unbound !== 'boolean')) {
         renameSync(path, path + '.corrupt')
         process.stderr.write('Quarantined a malformed transcript capture marker.\n')
         continue
       }
-      markers.push({path,marker})
+      if (!target || marker.scope === target) markers.push({path,marker})
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
@@ -145,7 +156,10 @@ function drainCaptures(db) {
   transaction(db, () => {
     for (const {marker} of markers) applyCapture(db,marker)
   })
-  for (const {path} of markers) rmSync(path,{force:true})
+  for (const {path,marker} of markers) {
+    rmSync(path,{force:true})
+    if (captured) captured.set(marker.scope,(captured.get(marker.scope) ?? 0)+1)
+  }
 }
 
 function messageOf(line, authorRole) {
@@ -156,15 +170,28 @@ function messageOf(line, authorRole) {
   if (typeof line.content !== 'string') return
   const wrapped = user && /<USER_REQUEST>([\s\S]*)<\/USER_REQUEST>/.exec(line.content)
   const text = (wrapped ? wrapped[1] : line.content).trim()
-  if (text) return {text, authorRole: user ? authorRole : authorRole === 'external' ? 'external' : 'worker'}
+  if (!text) return
+  const quotes = []
+  const count = wrapped && text.match(/@\[Quote\]/g)?.length
+  if (count) {
+    const tail = line.content.slice(wrapped.index + wrapped[0].length)
+    const metadata = /<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/.exec(tail)?.[1] ?? ''
+    const blocks = [...metadata.matchAll(/^@\[([^\]\r\n]+)\] is a \[([^\]\r\n]+)\]:\s*?$/gm)]
+    for (const [i, block] of blocks.entries()) {
+      if (block[1] === 'Quote' && block[2] === 'Text Block')
+        quotes.push(metadata.slice(block.index + block[0].length, blocks[i+1]?.index).trim())
+      if (quotes.length === count) break
+    }
+  }
+  const time = typeof line.created_at === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(line.created_at)
+    ? Date.parse(line.created_at) : NaN
+  return {text, quotes, observedAt: Number.isFinite(time) ? new Date(time).toISOString() : null,
+    originKind: user ? 'user_input' : 'model_output',
+    authorRole: user ? authorRole : authorRole === 'external' ? 'external' : 'worker'}
 }
 
-function ingest(db, cursor, limit) {
-  const ranges = db.prepare(`SELECT endByte,authorRole FROM transcript_ranges
-    WHERE scope=? AND sourceSessionId=? AND generation=? AND endByte>? AND endByte<=? ORDER BY endByte`)
-    .all(cursor.scope,cursor.sourceSessionId,cursor.generation,cursor.consumed,cursor.captured)
-  if (!ranges.length) return
-  let rangeIndex = 0
+// Byte positions refer to the original UTF-8 stream. Never advance across a partial last line.
+function* transcriptLines(cursor, from, until, metrics, budget = Infinity) {
   let descriptor
   try {
     descriptor = openSync(cursor.path, 'r')
@@ -172,18 +199,17 @@ function ingest(db, cursor, limit) {
     if (error.code === 'ENOENT') return
     throw error
   }
-  const events = []
-  let consumed = cursor.consumed
-  let position = consumed
+  let position = from, offset = from
   const pieces = []
   const chunk = Buffer.allocUnsafe(64 * 1024)
   try {
     if (fileId(fstatSync(descriptor, {bigint: true})) !== cursor.fileId) return
-    while (position < cursor.captured && events.length < limit) {
-      const count = readSync(descriptor, chunk, 0, Math.min(chunk.length, cursor.captured - position), position)
+    while (position < until && (position - from < budget || offset === from)) {
+      const count = readSync(descriptor, chunk, 0, Math.min(chunk.length, until - position), position)
+      metrics.scannedBytes += count
       if (!count) break
       let start = 0
-      while (start < count && events.length < limit) {
+      while (start < count) {
         const end = chunk.subarray(start, count).indexOf(10)
         if (end < 0) {
           pieces.push(Buffer.from(chunk.subarray(start, count)))
@@ -192,57 +218,128 @@ function ingest(db, cursor, limit) {
         pieces.push(chunk.subarray(start, start + end))
         const line = Buffer.concat(pieces).toString('utf8').trim()
         pieces.length = 0
-        const offset = consumed
         start += end + 1
-        consumed = position + start
-        if (!line) continue
-        let parsed
-        try { parsed = JSON.parse(line) } catch {
-          process.stderr.write('Skipped invalid transcript JSON at byte ' + offset + '\n')
-          continue
-        }
-        // A partial line may straddle Stop events. Keep the least privilege
-        // of its byte ranges even if the host attested the session later.
-        while (ranges[rangeIndex].endByte <= offset) rangeIndex++
-        let authority = authors.indexOf(ranges[rangeIndex].authorRole)
-        while (ranges[rangeIndex].endByte < consumed) {
-          rangeIndex++
-          authority = Math.max(authority, authors.indexOf(ranges[rangeIndex].authorRole))
-        }
-        const event = parsed && messageOf(parsed, authors[authority])
-        if (event) events.push({...event, sourceId: cursor.generation + ':' + offset})
+        yield {offset, end:position + start, line}
+        offset = position + start
+        if (offset - from >= budget) return
       }
       position += count
-      // A partial final line stays pending until a later Stop includes its newline.
     }
   } finally { closeSync(descriptor) }
+}
+
+// Offline only. Check generation, inode, byte offset, role ceiling and the original text
+// before attaching metadata. Missing or rotated transcripts retain their unknowns.
+export function repairEvents(db, scope) {
+  const metrics = {scannedBytes:0, repaired:0, quotes:0, dated:0, unmatched:0}
+  const update = db.prepare(`UPDATE memory_queue SET observed_at=?,origin_kind=?,quotes=?
+    WHERE id=? AND origin_kind='unknown' AND (leaseUntil IS NULL OR leaseUntil<=? OR done=1)`)
+  for (const cursor of db.prepare('SELECT * FROM transcript_cursor WHERE scope=? AND consumed>0').all(scope)) {
+    const rows = db.prepare(`SELECT id,sourceId,text,authorRole FROM memory_queue
+      WHERE scope=? AND sourceSessionId=? AND origin_kind='unknown' AND text<>''`).all(scope,cursor.sourceSessionId)
+    if (!rows.length) continue
+    const index = new Map(rows.map(row => [row.sourceId,row]))
+    const changes = []
+    for (const {offset,line} of transcriptLines(cursor,0,cursor.consumed,metrics)) {
+      const row = index.get(cursor.generation + ':' + offset)
+      if (!row) continue
+      let parsed
+      try { parsed = JSON.parse(line) } catch { continue }
+      const event = parsed && messageOf(parsed,row.authorRole)
+      if (event?.text === row.text && event.authorRole === row.authorRole) changes.push([row.id,event])
+    }
+    metrics.unmatched += rows.length
+    transaction(db, () => {
+      for (const [id,event] of changes) {
+        if (!update.run(event.observedAt,event.originKind,JSON.stringify(event.quotes),id,Date.now()).changes) continue
+        metrics.repaired++
+        metrics.unmatched--
+        metrics.quotes += event.quotes.length
+        if (event.observedAt) metrics.dated++
+      }
+    })
+  }
+  // Recover the freshness boundary without altering immutable history or claiming direct lineage.
+  transaction(db, () => {
+    for (const [table, source] of [['long_records','long_records'],['short_items','short_bodies']]) {
+      db.prepare(`UPDATE ${table} AS target SET observed_at=(
+        SELECT max(q.observed_at) FROM ${source} AS r,json_each(r.sources) AS s
+        JOIN memory_queue q ON q.id=json_extract(s.value,'$.id') AND q.scope=r.scope
+        WHERE r.scope=target.scope AND r.id=target.id)
+        WHERE scope=? AND observed_at IS NULL`).run(scope)
+    }
+  })
+  return metrics
+}
+
+function ingest(db, cursor, limit, metrics, budget) {
+  const ranges = db.prepare(`SELECT endByte,authorRole,purposes FROM transcript_ranges
+    WHERE scope=? AND sourceSessionId=? AND generation=? AND endByte>? AND endByte<=? ORDER BY endByte`)
+    .all(cursor.scope,cursor.sourceSessionId,cursor.generation,cursor.consumed,cursor.captured)
+  if (!ranges.length) return
+  let rangeIndex = 0, consumed = cursor.consumed
+  const events = []
+  let previous = db.prepare(`SELECT text,origin_kind AS originKind,authorRole,purposes FROM memory_queue
+    WHERE scope=? AND sourceSessionId=? AND sourceId LIKE ? ORDER BY id DESC LIMIT 1`)
+    .get(cursor.scope,cursor.sourceSessionId,cursor.generation + ':%')
+  for (const {offset,end,line} of transcriptLines(cursor,consumed,cursor.captured,metrics,budget)) {
+    consumed = end
+    if (!line) continue
+    let parsed
+    try { parsed = JSON.parse(line) } catch {
+      process.stderr.write('Skipped invalid transcript JSON at byte ' + offset + '\n')
+      continue
+    }
+    // Keep the least privilege across Stop boundaries.
+    while (ranges[rangeIndex].endByte <= offset) rangeIndex++
+    let authority = authors.indexOf(ranges[rangeIndex].authorRole)
+    let purposes = ranges[rangeIndex].purposes
+    while (ranges[rangeIndex].endByte < consumed) {
+      rangeIndex++
+      authority = Math.max(authority, authors.indexOf(ranges[rangeIndex].authorRole))
+      purposes &= ranges[rangeIndex].purposes
+    }
+    const event = parsed && messageOf(parsed, authors[authority])
+    if (!event) continue
+    if (event.originKind === 'model_output' && previous?.originKind === 'model_output' &&
+        previous.text === event.text && previous.authorRole === event.authorRole && previous.purposes === purposes) continue
+    previous = {...event, purposes, sourceId: cursor.generation + ':' + offset}
+    events.push(previous)
+    if (events.length >= limit) break
+  }
   if (consumed === cursor.consumed) return
   transaction(db, () => {
     const advanced = db.prepare(`UPDATE transcript_cursor SET consumed=? WHERE scope=? AND
       sourceSessionId=? AND generation=? AND consumed=?`)
       .run(consumed, cursor.scope, cursor.sourceSessionId, cursor.generation, cursor.consumed)
     if (!advanced.changes) return
+    metrics.enqueued += events.length
+    metrics.advancedBytes += consumed - cursor.consumed
     for (const event of events) enqueue(db, {...cursor, ...event})
     db.prepare('DELETE FROM transcript_ranges WHERE scope=? AND sourceSessionId=? AND generation=? AND endByte<=?')
       .run(cursor.scope,cursor.sourceSessionId,cursor.generation,consumed)
   })
 }
 
-export function pendingScopes(db) {
-  drainCaptures(db)
+export function pendingScopes(db,{scope,destination = LOCAL,captured} = {}) {
+  drainCaptures(db,scope,captured)
   const now = Date.now()
-  return db.prepare(`SELECT scope FROM memory_queue WHERE done=0 AND retry_after<=?
+  return db.prepare(`SELECT scope FROM memory_queue WHERE done=0 AND retry_after<=? AND (purposes & ?)<>0
     UNION SELECT scope FROM transcript_cursor WHERE consumed<captured
+    UNION SELECT scope FROM short_items WHERE status='expired' OR (status IN ('open','done') AND expires_at<=?)
     EXCEPT SELECT scope FROM memory_queue WHERE done=0 AND leaseUntil>?
-    ORDER BY scope`).all(now,now).map(row => row.scope)
+    ORDER BY scope`).all(now,destination,new Date(now).toISOString(),now).map(row => row.scope)
+    .filter(value => !scope || value === scope)
 }
 
-const eventColumns = 'id, scope, authorRole, sourceSessionId, sourceId, text'
+const eventColumns = `id, scope, authorRole, sourceSessionId, sourceId, text, origin_kind AS originKind,
+  observed_at AS observedAt, quotes, purposes`
+const decodeEvent = row => ({...row, quotes: JSON.parse(row.quotes)})
 
 export function requireLease(db, {scope, consumerId, batchId}) {
   const events = db.prepare(`SELECT ${eventColumns} FROM memory_queue
     WHERE scope=? AND consumerId=? AND batchId=? AND leaseUntil>? AND done=0 ORDER BY id`)
-    .all(scope, consumerId, batchId, Date.now())
+    .all(scope, consumerId, batchId, Date.now()).map(decodeEvent)
   if (!events.length) throw new Error('LEASE_LOST')
   return events
 }
@@ -260,12 +357,19 @@ export function deferBatch(db, batchId, consumerId, delayMs = 30_000) {
     .run(now,delayMs,batchId,consumerId,now).changes
 }
 
-export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000}) {
+export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000,
+  scanBytes = 1024 * 1024, metrics = {}, destination = LOCAL, groupByRole = false, bindRole = false}) {
   if (!scope || !consumerId || !Number.isInteger(limit) || limit < 1 || limit > 100 ||
       !Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error('Invalid batch request')
-  drainCaptures(db)
-  for (const cursor of db.prepare('SELECT * FROM transcript_cursor WHERE scope=? AND consumed<captured')
-    .all(scope)) ingest(db, cursor, limit)
+  drainCaptures(db,scope)
+  Object.assign(metrics,{scannedBytes:0,advancedBytes:0,enqueued:0})
+  if (!Number.isSafeInteger(scanBytes) || scanBytes < 1) throw new RangeError('Invalid scan budget')
+  const cursors = db.prepare(`SELECT * FROM transcript_cursor WHERE scope=? AND consumed<captured
+    ORDER BY consumed,stamp`).all(scope)
+  for (const cursor of cursors) {
+    if (metrics.scannedBytes >= scanBytes || metrics.enqueued >= limit) break
+    ingest(db,cursor,limit - metrics.enqueued,metrics,scanBytes - metrics.scannedBytes)
+  }
   return transaction(db, () => {
     const now = Date.now()
     const active = db.prepare('SELECT batchId,consumerId,leaseUntil FROM memory_queue WHERE scope=? AND done=0 AND leaseUntil>? LIMIT 1')
@@ -274,19 +378,41 @@ export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000}
     const batchId = active?.batchId ?? randomUUID()
     const leaseUntil = active?.leaseUntil ?? now + leaseMs
     if (!active) {
-      const pending = db.prepare(`SELECT id,authorRole,(retry_count>0) AS retry FROM memory_queue
-        WHERE scope=? AND done=0 AND retry_after<=? ORDER BY retry,id LIMIT ?`).all(scope,now,limit)
+      const pending = db.prepare(`SELECT id,authorRole,(retry_count>0) AS retry,
+        length(CAST(json_quote(text) AS BLOB))+length(CAST(quotes AS BLOB)) AS bytes FROM memory_queue
+        WHERE scope=? AND done=0 AND retry_after<=? AND (purposes & ?)<>0 ORDER BY retry,id LIMIT ?`)
+        .all(scope,now,destination,groupByRole ? limit * 4 : limit)
       if (!pending.length) return null
-      // Consecutive evidence with the same authority can be safely considered
-      // together. An assistant reply must never make its user an untrusted author.
       const first = pending[0]
-      const boundary = pending.findIndex(row => row.authorRole !== first.authorRole || row.retry !== first.retry)
-      const ids = pending.slice(0,boundary === -1 ? pending.length : boundary).map(row => row.id)
+      // A deferred poison event retries alone. Independent roles never share a model context.
+      const ids = []
+      let bytes = 0
+      for (const row of pending) {
+        if (row.retry !== first.retry) break
+        if (row.authorRole !== first.authorRole) {
+          if (groupByRole) continue
+          break
+        }
+        // Never truncate or skip a large first event. It travels alone, via pages on MCP.
+        if (groupByRole && ids.length && bytes + row.bytes > 16 * 1024) break
+        ids.push(row.id)
+        bytes += row.bytes
+        if (first.retry || ids.length === limit) break
+      }
+      if (bindRole) {
+        const bound = db.prepare('SELECT * FROM organizer_sessions WHERE consumer_id=?').get(consumerId)
+        if (bound && (bound.scope !== scope || bound.author_role !== first.authorRole))
+          return {status:'FRESH_ORGANIZER_REQUIRED'}
+        db.prepare(`INSERT INTO organizer_sessions(consumer_id,scope,author_role,batch_id) VALUES (?,?,?,?)
+          ON CONFLICT(consumer_id) DO UPDATE SET batch_id=excluded.batch_id,page=NULL,opened='[]'`)
+          .run(consumerId,scope,first.authorRole,batchId)
+      }
       db.prepare(`UPDATE memory_queue SET batchId=?,consumerId=?,leaseUntil=?
         WHERE id IN (${ids.map(() => '?').join(',')})`)
         .run(batchId, consumerId, leaseUntil, ...ids)
     }
-    const events = db.prepare(`SELECT ${eventColumns} FROM memory_queue WHERE batchId=? ORDER BY id`).all(batchId)
+    const events = db.prepare(`SELECT ${eventColumns} FROM memory_queue WHERE batchId=? ORDER BY id`).all(batchId).map(decodeEvent)
+    if (events.some(event => !(event.purposes & destination))) return null
     return {batchId, scope, events, leaseUntil}
   })
 }

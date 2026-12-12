@@ -26,7 +26,8 @@ function setup(t) {
     enqueue(db,{scope, authorRole:role, sourceSessionId:role, sourceId:randomUUID(), text:'Observed'})
     const batch = pullBatch(db,{scope, consumerId:'organizer'})
     assert.deepEqual(batch.events.map(event => event.authorRole),[role])
-    const request = {scope, batchId:batch.batchId, proposalId:randomUUID(), operations}
+    const request = {scope, batchId:batch.batchId, proposalId:randomUUID(),
+      operations:operations.map(op => ({...op,sourceIds:[batch.events[0].id]}))}
     const result = service.commit(request,'organizer')
     if (result.status !== 'COMMITTED') {
       // Release the rejected batch before the next assertion switches authors.
@@ -122,7 +123,7 @@ test('a SQLite automatic rollback preserves the original error', t => {
   assert.equal(readShort(db,scope,'entry'),null)
 })
 
-test('only the owner may shrink or remove outward step markers', t => {
+test('only the owner may change outward step markers, including a same-length replacement', t => {
   const {db,submit} = setup(t)
   function edit(role, expectedVersion, outwardSteps, expectedStatus) {
     const data = {...procedure.data, steps:['inspect','publish','notify']}
@@ -133,8 +134,10 @@ test('only the owner may shrink or remove outward step markers', t => {
   edit('worker', 1, undefined, 'FORBIDDEN')
   edit('worker', 1, [2], 'FORBIDDEN')
   edit('worker', 1, [], 'FORBIDDEN')
-  edit('worker', 1, [2,3], 'COMMITTED')
-  edit('worker', 2, [1,2,3], 'COMMITTED')
+  edit('worker', 1, [2,3], 'FORBIDDEN')
+  edit('owner', 1, [2,3], 'COMMITTED')
+  edit('worker', 2, [1,2,3], 'FORBIDDEN')
+  edit('owner', 2, [1,2,3], 'COMMITTED')
   edit('owner', 3, [2], 'COMMITTED')
   edit('owner', 4, undefined, 'COMMITTED')
   assert.equal(db.prepare('SELECT rev FROM long_revisions WHERE scope=?').get(scope).rev, 5)
@@ -171,7 +174,7 @@ test('v1 migration keeps the strongest current fact, appends linked history, and
   assert.throws(() => openDatabase(file,{readOnly:true}),/upgrade/u)
   const db = openDatabase(file)
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version,5)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version,6)
     assert.equal(db.prepare('SELECT count(*) AS n FROM procedure_outcomes').get().n,0)
     for (const id of ['worker','owner-old']) {
       const historical = historyLong(db,scope,id)

@@ -22,7 +22,7 @@ process.on('message', async message => {
     }
     if (!batch) throw new Error('Racing writer could not claim its source')
     const proposal = { batchId: batch.batchId, scope: message.scope, proposalId: randomUUID(),
-      operations: [message.operation] }
+      operations: [{...message.operation,sourceIds:[batch.events[0].id]}] }
     process.send(service.commit(proposal, message.consumer))
     return
   }

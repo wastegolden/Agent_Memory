@@ -30,12 +30,12 @@ function fixture(t) {
   const service = new CommitService(db)
   function commit(target, operations) {
     enqueue(db,{scope:target,sourceSessionId:'SOURCE_PRIVATE',sourceId:randomUUID(),authorRole:'owner',text:'QUEUE_PRIVATE'})
-    const {batchId} = pullBatch(db,{scope:target,consumerId:'organizer'})
-    assert.equal(service.commit({scope:target,batchId,proposalId:randomUUID(),operations},'organizer').status,'COMMITTED')
+    const {batchId,events} = pullBatch(db,{scope:target,consumerId:'organizer'})
+    assert.equal(service.commit({scope:target,batchId,proposalId:randomUUID(), operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))},'organizer').status,'COMMITTED')
   }
   const records = [proc, fact('global'), fact('staging',{context:'staging'}), fact('past',{validUntil:'2000-01-01'}),
     fact('future',{validFrom:'2099-01-01'}), fact('removed'), fact('missing'), fact('unset')]
-  commit(scope, [...records.flatMap(r => [short('short-' + r.id),promotion(r)]),
+  commit(scope, [...records.flatMap(r => [short('short-' + r.id, r.validFrom ? 'done' : 'open'),promotion(r)]),
     short('open'),short('done','done'),short('expired','expired'),{...proc,type:'long.put',id:'same-title'}])
   commit(scope, [{...proc,type:'long.put',expectedVersion:1}, {type:'long.remove',id:'removed',expectedVersion:1}])
   // Legacy unsafe public label, orphaned pointer, and same ID in another scope.

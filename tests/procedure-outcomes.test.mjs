@@ -18,7 +18,7 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
     const {dir} = sandbox(t)
     const file = join(dir, 'memory.sqlite')
     const db = openDatabase(file)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6)
     db.exec(`DROP TABLE procedure_outcomes; DROP TABLE long_revisions; DROP TABLE long_events;
       DROP INDEX procedures_by_scope; DROP INDEX procedure_history_by_scope;
       ALTER TABLE session_roles DROP COLUMN seen_long_rev;
@@ -39,7 +39,7 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
     assert.throws(() => openDatabase(file, {readOnly: true}), /upgrade/)
     const upgraded = openDatabase(file)
     onExit(t, () => upgraded.close())
-    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 5)
+    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 6)
     assert.equal(upgraded.prepare('SELECT rev FROM list_revisions WHERE scope=?').get(scope).rev, 8)
     assert.deepEqual(upgraded.prepare('SELECT * FROM procedure_outcomes ORDER BY id').all(), outcomes)
     assert.deepEqual(upgraded.prepare('SELECT seen_rev,seen_long_rev FROM session_roles ORDER BY conversationId').all()
@@ -72,7 +72,7 @@ test('v4 read-only requires an upgrade; a writer only adds no_capture and keeps 
   upgrade.close()
   const reader = openDatabase(file, {readOnly:true})
   onExit(t, () => reader.close())
-  assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 5)
+  assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 6)
   assert.deepEqual(reader.prepare('PRAGMA table_info(session_roles)').all(), freshColumns)
   assert.deepEqual({...reader.prepare('SELECT * FROM session_roles').get()},
     {conversationId:'root', role:'owner', scope, seen_rev:8, snapshot:'[]', seen_long_rev:4, no_capture:0})
@@ -98,8 +98,8 @@ test('stdio reports bind an authenticated session to a live procedure and expose
   const service = new CommitService(db)
   function commit(...operations) {
     enqueue(db, {scope, sourceId: randomUUID(), sourceSessionId: 'seed', authorRole: 'owner', text: 'Check release procedure'})
-    const {batchId} = pullBatch(db, {scope, consumerId: 'organizer'})
-    assert.equal(service.commit({scope, batchId, proposalId: randomUUID(), operations}, 'organizer').status, 'COMMITTED')
+    const {batchId,events} = pullBatch(db, {scope, consumerId: 'organizer'})
+    assert.equal(service.commit({scope, batchId, proposalId: randomUUID(), operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))}, 'organizer').status, 'COMMITTED')
   }
   commit(procedure, {type: 'long.put', id: 'internal-mode', kind: 'fact', title: 'Mode', expectedVersion: 0,
     data: {subject: 'platform', key: 'mode', value: 'test'}},
@@ -118,7 +118,7 @@ test('stdio reports bind an authenticated session to a live procedure and expose
   const read = (handle, version) => call('read', {handle, version})
   const v1 = await handleFor('Checklist')
   const {lastOutcome, recentFailures, fallbackVersion} = await read(v1)
-  assert.deepEqual([lastOutcome, recentFailures, fallbackVersion], [null, 0, null])
+  assert.deepEqual([lastOutcome, recentFailures, fallbackVersion], [null, null, null])
   const fact = await handleFor('Mode')
   assert.equal(Object.hasOwn(await read(fact), 'lastOutcome'), false)
   assert.deepEqual(await read(fact, 1), {status:'INVALID_HANDLE'})
@@ -151,10 +151,11 @@ test('stdio reports bind an authenticated session to a live procedure and expose
     {status: 'OK'})
   let view = await read(v2)
   assert.deepEqual(view.lastOutcome, {procedureVersion: 2, status: 'failed', failedStep: 1, outwardDone: false,
-    detail: 'missing input', authorRole: 'worker', recordedAt: new Date(view.lastOutcome.recordedAt).toISOString()})
+    authorRole: 'worker', recordedAt: new Date(view.lastOutcome.recordedAt).toISOString()})
   assert.deepEqual([view.recentFailures, view.fallbackVersion], [1, 1])
   const historical = await read(v2, view.fallbackVersion)
-  assert.deepEqual(historical, {status:'OK', record:{kind:'procedure', title:'Checklist', data:procedure.data,
+  assert.ok(historical.executionHandle && historical.executionHandle !== v2)
+  assert.deepEqual(historical, {status:'OK',executionHandle:historical.executionHandle, record:{kind:'procedure', title:'Checklist', data:procedure.data,
     context:'', validFrom:null, validUntil:null, version:1}, sources:[{kind:'event', id:1}]})
   assert.deepEqual(await read(v2, 99), {status:'NOT_FOUND'})
   assert.deepEqual(await read(v1, 1), {status:'INVALID_HANDLE'})
@@ -188,7 +189,7 @@ test('stdio reports bind an authenticated session to a live procedure and expose
   assert.deepEqual(await report(v2, {status: 'ok'}), {status: 'INVALID_HANDLE'})
   const restored = await handleFor('Checklist')
   view = await read(restored)
-  assert.deepEqual([view.lastOutcome.procedureVersion, view.recentFailures, view.fallbackVersion], [2, 0, null])
+  assert.deepEqual([view.lastOutcome,view.recentFailures,view.fallbackVersion],[null,null,null])
   await report(restored, {status: 'failed'})
   assert.deepEqual([(await read(restored)).lastOutcome.outwardDone, (await read(restored)).fallbackVersion], [null, null])
   assert.deepEqual(await read(restored, 3), {status:'NOT_FOUND'})
@@ -207,8 +208,8 @@ test('outward evidence is three-state for marked and unmarked procedures', t => 
     const data = {conditions:[], steps:['inspect','send'], parameters:[]}
     if (markers) data.outwardSteps = markers
     enqueue(db, {scope, sourceId:randomUUID(), sourceSessionId:'s', authorRole:'worker', text:'evidence'})
-    const {batchId} = pullBatch(db, {scope, consumerId:'organizer'})
-    const op = {...procedure, id, title:id, data}
+    const {batchId,events} = pullBatch(db, {scope, consumerId:'organizer'})
+    const op = {...procedure, id, title:id, data, sourceIds:[events[0].id]}
     assert.equal(service.commit({scope, batchId, proposalId:id, operations:[op, {...op, expectedVersion:1}]},
       'organizer').status, 'COMMITTED')
     recordProcedureOutcome(db, {...identity, procedureId:id, procedureVersion:1, status:'ok'})
@@ -217,7 +218,7 @@ test('outward evidence is three-state for marked and unmarked procedures', t => 
     assert.deepEqual(search.read({handle, version:0}, {...identity, scope:'other'}), {status:'INVALID_HANDLE'})
     for (const [args, expected] of [
       [{status:'failed'}, null], [{status:'ok'}, null], [{status:'fallback'}, null],
-      [{status:'failed', failedStep:1}, markers?.length ? false : null],
+      [{status:'failed', failedStep:1}, null],
       [{status:'failed', failedStep:2}, markers?.length ? true : null],
       [{status:'failed', failedStep:2, outwardDone:false}, Boolean(markers?.length)],
       [{status:'failed', outwardDone:false}, false], [{status:'failed', outwardDone:true}, true],
@@ -236,10 +237,10 @@ test('fallback selects the highest surviving version with a winning count and a 
   const search = new MemorySearch(db)
   const identity = {scope, sessionId:'runner', authorRole:'owner'}
   enqueue(db, {scope, sourceId:'seed', sourceSessionId:'s', authorRole:'owner', text:'checklist'})
-  const {batchId} = pullBatch(db, {scope, consumerId:'organizer'})
+  const {batchId,events} = pullBatch(db, {scope, consumerId:'organizer'})
   const operations = [procedure, {...procedure,expectedVersion:1}, {type:'long.remove',id:procedure.id,expectedVersion:2},
     {...procedure,expectedVersion:3}]
-  assert.equal(new CommitService(db).commit({scope,batchId,proposalId:'p',operations},'organizer').status, 'COMMITTED')
+  assert.equal(new CommitService(db).commit({scope,batchId,proposalId:'p', operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))},'organizer').status, 'COMMITTED')
   const {handle} = search.search({text:procedure.title},identity).results[0]
   const outcome = (version,status) => recordProcedureOutcome(db, {...identity, procedureId:procedure.id,
     procedureVersion:version, status, outwardDone:false})

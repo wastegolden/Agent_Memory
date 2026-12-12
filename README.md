@@ -1,10 +1,10 @@
 # Agent Memory
 
-Antigravity CLI / App 的本地记忆插件。开场注入一张短期清单，后续只注入变化。对话按 ID 读取细节；跨会话使用的事实与程序通过短标题和临时句柄检索。
+Antigravity CLI / App 的本地记忆插件。短期事项按 ID 读取，事实与程序按范围检索。Node.js 24+ 即可运行。
 
-## 安装和验证
+## 安装与升级
 
-让启动 Antigravity 的环境能执行 Node.js 24 或更新版本。在插件根目录运行以下命令。
+新安装在插件根目录执行以下命令。旧版用户请先完成备份和副本验证。
 
 ```sh
 node --version
@@ -13,66 +13,79 @@ agy plugin install .
 agy plugin list --json
 ```
 
-在 CLI 的插件列表或 App 的 **Customizations → Installed** 中确认 `agent-memory` 已启用，打开新会话。开场应出现短期清单及 `list_rev`。调用 `short_term_list` 可重拉清单；在空库用具体主题调用 `search`，应返回 `NO_EVIDENCE`。在 App 中单独检查 MCP、Agents、Rules 和 Hooks 的加载状态。[官方插件安装与管理](https://antigravity.google/docs/marketplace/) · [插件校验](https://antigravity.google/docs/build-plugins/)
+0.2.0 使用 SQLite **v6**。首次可写打开会自动升级 v1～v5。只读入口遇到旧库会提示升级。旧版插件无法直接使用 v6。
 
-插件可直接用 Node 启动。开发用的 `npm install` 仅用于 J2 基线测试。首次可写打开会将 SQLite v1、v2 或 v3 升至 v4，保留清单版本、历史修订和已有程序回执。只读入口遇到旧库会提示升级。
-
-## 整理模式
-
-**B · 子代理（默认）**　主对话调用 `memory-organizer`。子代理通过专用工具逐批领取证据并提交。容量不足时，同一消费者可在原租约内调整提案并立即重提。
-
-**A · 独立 daemon**　在启动宿主及 daemon 的环境中设置相同的 `MEMORY_MODE=daemon` 和数据目录。用本机进程环境提供模型设置，然后在插件目录启动：
+1. 停止旧 daemon、Hook 和常驻 MCP 的写入。对 `MEMORY_DATA_DIR` 做一致备份，保留 WAL、`pending-stops`、`no-capture` 以及游标指向的原始转录。保留旧插件版本。
+2. 先在隔离副本运行以下命令。`release` 为示例范围。范围名称可从数据库的 `SELECT DISTINCT scope FROM memory_queue` 和 `transcript_cursor` 查询。升级只需一次，回填按范围运行。
+3. 核对完整性、回执、游标、待处理数量与回填统计。正式切换时将 Hook、MCP 和 daemon 一起更新，使用相同数据目录，重启宿主。回滚时成套恢复备份和旧插件。
 
 ```sh
-node src/organizer/daemon.mjs
+node src/organizer/maintenance.mjs --db ./copy/memory.sqlite --scope release --upgrade
+node src/organizer/maintenance.mjs --db ./copy/memory.sqlite --scope release --repair
+node experiments/replay.mjs --db ./copy/memory.sqlite
 ```
 
-`node src/organizer/daemon.mjs --once` 处理最多一个批次。常驻进程可在主会话退出后继续整理。模型调用失败或提案被拒时，daemon 释放该批租约。首次延迟 30 秒，连续失败时延迟翻倍，上限一小时。其余就绪批次可继续处理。切换模式后重启宿主 MCP 进程。
+`--repair` 按原转录文件标识、代次、字节偏移、正文和来源权限核对。匹配时补原观察时间、输入类型和引用，旧修订的直接来源仍为未知。原文件移位或改写时保留不确定项。回填前暂停消费，以免旧证据缺少时间边界。单独运行维护命令只查看积压。`--expire` 归档过期短期事项，`--clear-done` 还会清空已完成事件的正文与引用，保留去重键和来源 ID。清理前请保留回放副本。
 
-两种模式均按来源权限提交。优先级从高到低为 `owner`、`worker`、`external`，修改、合并、归档、晋升和容量淘汰只能作用于本级或更低级的记录。在 A 模式下，请让顶层会话先调用一次只读工具。宿主提供的当前会话等于根会话、无父会话且代理名为空时，插件登记 owner。B 模式还可由通过认证的整理子代理确认其父会话为根会话。登记前采集的用户输入保留 worker 权限。
+## 数据范围与接收方
 
-| 环境变量 | 含义 |
+**新采集和旧库数据默认仅限本机。** 宿主 MCP 与 Hook 默认按云端接收方过滤。使用可信本地模型时，将宿主进程的 `MEMORY_RECIPIENT` 设为 `local`。云端宿主在没有获准数据时会看到空目录。本机 daemon 可单独消费私密证据。
+
+| 变量 | 生效范围 |
 |---|---|
-| `MEMORY_MODE` | `subagent`（默认）或 `daemon` |
-| `MEMORY_DATA_DIR` | 本机私有数据目录的绝对路径。默认是当前用户主目录下的 `.agent-memory`。Hook、MCP 和 daemon 须使用同一目录。 |
-| `MEMORY_CAPACITY` | 每个范围的短期清单上限，15～20，默认 18。 |
-| `MEMORY_SCOPE` | 可选的固定范围。默认按工作区集合生成范围；无工作区时按会话隔离。显式使用同一范围的会话共享该范围的记忆。 |
-| `MEMORY_CONTEXT` | 默认检索情境，例如 `staging`。可在单次搜索中指定 `context`。未指定任何情境时，可见全局事实和程序。 |
-| `MEMORY_API_STYLE` | A 模式的协议，`openai`（默认）或 `gemini`。 |
-| `MEMORY_API_BASE_URL` | A 模式的 API 根地址，含服务所需的版本前缀。OpenAI 兼容模式追加 `chat/completions`，Gemini 原生模式追加 `models/<model>:generateContent`。 |
-| `MEMORY_API_MODEL`、`MEMORY_API_KEY` | 模型名，以及服务需要时使用的凭据。通过本地环境提供。A 会向该服务发送批次证据、相关事实的摘要、相关程序的完整步骤、最近三条回执及最多两个失败旧版的步骤与失败详情。 |
+| `MEMORY_DATA_DIR` | 绝对路径，默认 `~/.agent-memory`。所有入口共用。 |
+| `MEMORY_SCOPE` | 默认按工作区集合生成，无工作区时按会话隔离。固定值会让相同范围的会话共享记忆。 |
+| `MEMORY_CONTEXT` | 默认检索情境，例如 `staging`。单次搜索可指定 `context`。 |
+| `MEMORY_ROOT_CONVERSATION_ID` | 可信启动器提供的当前根会话 ID。只在与本次 ID 相同且无父会话、代理身份或禁止采集标记时生效。 |
+| `MEMORY_CAPACITY` | 短期清单上限 15～20，默认 18。 |
+| `MEMORY_RECIPIENT` | MCP 与 Hook 的接收方，`cloud` 或 `local`。由宿主环境指定。 |
+| `MEMORY_CAPTURE_PURPOSES` | 仅对新采集边界授权。逗号分隔的 `local,cloud,rsi,cortex,training`，默认 `local`。额外用途必须固定 `MEMORY_SCOPE`。`cortex` 和 `training` 仅保留标记。 |
 
-## 工具
+只有确认该范围的原文、引用及派生内容可以交给对应接收方时才授权。常见本机路径、内网地址、口令和凭据字面量会保留在本机。模式匹配无法识别所有秘密。云端整理视图省略原会话 ID、来源路径、配置情境与执行反馈自由文本。派生记录继承限制。
 
-| 调用方 | 工具 | 返回 |
-|---|---|---|
-| 主对话 | `short_term_list`、`short_term_read({id})` | 目录版本与四个索引字段，或指定 ID 的正文与来源。 |
-| 主对话 | `search({text, scope?, context?})`、`read({handle, version?})` | 在会话绑定范围内搜索。例：`{"text":"DB_PORT","context":"staging"}`。按句柄读取当前记录，或用正整数版本号读取该程序的历史快照。多词查询优先匹配全部词，未命中时按匹配词数排序。超过四条时返回 `REFINE_QUERY`，可按单个主题重查。零命中时返回停止信号。 |
-| 主对话、工作子代理 | `report_outcome({handle, status, failedStep?, outwardDone?, detail?})` | 用执行时的程序句柄报告 `ok`、`failed` 或 `fallback`。步骤从 1 起算，详情最多 240 字。回执不触发清单更新。 |
-| 整理子代理 | `organizer_pull_batch`、`organizer_commit` | 带租约的批次、现有版本和提案契约，以及事务回执。宿主提供的身份决定调用权限。 |
+宿主可通过 Hook 的显式根 ID、可信启动器或 MCP 元数据确认根会话。标准 Hook 字段不保证提供根 ID，缺少证明时请在首次 Stop 前调用 `short_term_list`。早期采集的证据保留原权限。模型回复最高为 `worker`。[Antigravity Hook 字段](https://antigravity.google/docs/hooks/)
 
-读取当前程序时，`lastOutcome` 是最近回执，`recentFailures` 是当前版本累计失败次数。`outwardDone` 有三态。显式报告已触达，或失败步骤达到任一 `outwardSteps` 标记时为 `true`。显式报告未触达，或失败发生在首个标记之前时为 `false`。其余为 `null`。已触达的证据优先。
+## 整理与观测
 
-最近回执属于当前版本、状态为 `failed` 且 `outwardDone === false` 时，`fallbackVersion` 才可能有值。取尚未删除、至少成功一次、成功次数多于失败次数且最后回执为 `ok` 或 `fallback` 的最高旧版本。可用同一句柄及该版本号读取旧步骤。执行回执始终归属于句柄绑定的当前版本。
+默认 `MEMORY_MODE=subagent`。宿主按需调用 `memory-organizer`。首次 Hook 仅提示清单版本及模式，后续按修订发送变化摘要。子代理按同一权限连续消费，遇到 `FRESH_ORGANIZER_REQUIRED` 由新的整理会话接手。
 
-整理器会收到 `failedRevisions` 中最近两个有失败或回退回执的旧版（如有），用于核对旧步骤及失败详情。已有副作用标记的程序仅允许 owner 减少或移除标记。首次 Hook 仍发送短期目录，后续 `PreInvocation` 会用一行列出长期记录的增改删，过长时折叠为计数。纯回执和无变化调用均保持零注入。
+后台消费时，在宿主和独立进程中设置 `MEMORY_MODE=daemon`。以下 PowerShell 示例使用本机 OpenAI 兼容端点，模型名和端口按本机服务配置。
 
-## 只读导出
+```powershell
+$env:MEMORY_MODE = 'daemon'
+$env:MEMORY_API_STYLE = 'openai'
+$env:MEMORY_API_BASE_URL = 'http://127.0.0.1:8080/v1'
+$env:MEMORY_API_MODEL = 'local-model'
+node src/organizer/daemon.mjs --once
+```
+
+省略 `--once` 后常驻。每轮对每个可领取范围各处理一批。单批共享 90 秒模型调用期限与 120 秒租约。失败批先等待 30 秒，连续失败时延迟翻倍，最长一小时。统计包含 Stop、未读字节、队列、最老等待、重试、净消化、扫描字节、请求体字节和模型输入字节。字节数无法直接换算为计费 token。
+
+`MEMORY_API_STYLE` 支持 `openai`、`gemini` 和 `claude`。HTTP 通过 `MEMORY_API_KEY` 可选鉴权。非回环 HTTP 服务必须使用 HTTPS。远程 HTTP 和一次性 Claude CLI 都需要 `MEMORY_ALLOW_CLOUD=1` 及固定范围，且仅能领取已有 `cloud` 授权的事件。CLI 需要本机已登录的 `claude`，每次使用空工作目录，禁用工具、MCP、Hook、技能与会话持久化。接收端自身的保留策略独立于插件。
+
+## 读取和反馈
+
+| 工具 | 行为 |
+|---|---|
+| `short_term_list`、`short_term_read({id})` | 查看当前范围的目录、指定正文与来源。 |
+| `search({text,context?,runId?})` | 在可见候选中选最多四个短标题和会话句柄。`REFINE_QUERY` 表示需缩小范围，`NO_EVIDENCE` 时停止重复查询。 |
+| `read({handle,version?,runId?})` | 查看证据。历史程序版本另发 `executionHandle`，实际执行旧版时用它上报。 |
+| `report_use({handle,runId})` | 标记本次实际采用的版本。需先用相同运行 ID 调用 `read`。 |
+| `report_outcome({handle,runId?,status,failedStep?,outwardDone?,detail?})` | 状态支持 `ok`、`failed`、`fallback`。步骤从 1 开始，详情最多 240 字。 |
+| `organizer_pull_batch`、`organizer_commit` | 整理器专用。按固定租约分页，读取修订目标后提交。 |
+
+将同一不含隐私的 `runId` 贯穿一次尝试。`memory_usage` 分开记录召回、打开、采用、执行结果。重复回执幂等，改报冲突返回 `RUN_CONFLICT`。兼容省略运行 ID 的旧调用，此时不记检索轨迹，回执也无法按运行去重。没有当前版回执时 `lastOutcome`、`recentFailures` 和 `fallbackVersion` 都为 `null`。
+
+## 本机桥接与验证
 
 ```sh
 node src/bridge/export.mjs --scope release --since-outcome-id 42 --db ./memory.sqlite
-node src/bridge/export.mjs --workspace ./workspace
-```
-
-指定 `--scope` 或 `--workspace` 之一。工作区沿用会话范围配置，`--db` 默认使用插件数据库。命令从已有 v4 库读取一个快照，在标准输出返回 `{schemaVersion:1, scope, exportedAt, procedures, procedureHistory, outcomes, cursors}`。范围内的当前程序和历史包含删除标记。`--since-outcome-id` 仅筛选 ID 大于该值的回执。游标仅含 `sourceSessionId`、`path`、`fileId`、`captured`。事实、短期记录、会话角色和证据队列均不在导出范围内。
-
-## 开发验证
-
-```sh
+node src/bridge/promotions.mjs --workspace ./workspace --context staging
 npm install
-npm run test:j2
-node --test tests/*.test.mjs
+npm test
 agy plugin validate --strict --json .
 ```
 
-Windows 可使用 `npm.cmd`。J2 基线含 21 个 Vitest 套件、226 个用例；新增测试使用原生 Node 测试运行器，临时 SQLite、独立写进程、真实 stdio/Hook 和本地 HTTP 模型夹具。[架构、目录与提交语义](./DESIGN.md)
+本机 `export.mjs` 保留 v1 程序、历史、执行回执及转录游标，含本机路径。`--since-outcome-id` 只筛选回执。两个导出入口均可用 `--purpose rsi` 获取限用途快照，省略转录游标、来源、会话值与反馈详情。请勿将本机快照发布到仓库。
+
+开发依赖用于上游 J2 测试。插件可独立运行。[架构与实验](./DESIGN.md) · [插件管理](https://antigravity.google/docs/marketplace/)

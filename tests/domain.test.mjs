@@ -31,7 +31,8 @@ function fixture(t, options = {}) {
     enqueue(db, { ...author, sourceId, text: 'Observed ' + sourceId })
     const batch = pullBatch(db, { scope: author.scope, consumerId: claimant, limit: 1 })
     assert.ok(batch)
-    return { batchId: batch.batchId, scope: batch.scope, proposalId: randomUUID(), operations }
+    return { batchId: batch.batchId, scope: batch.scope, proposalId: randomUUID(),
+      operations: operations.map(op => ({sourceIds:[batch.events[0].id], ...op})) }
   }
   function commit(operations, author = owner) {
     return service.commit(proposal(operations, author), consumer)
@@ -107,7 +108,7 @@ test('default capacity keeps eighteen open commitments and returns capacity sign
   assert.equal(service.commit(pending, consumer).status, 'CAPACITY_REACHED')
   assert.deepEqual(listShort(db, scope), full)
   const revised = { ...pending, proposalId: randomUUID(), operations: [
-    short(ids[0], { status: 'done', expectedVersion: 1 }), ...pending.operations,
+    short(ids[0], { status: 'done', expectedVersion: 1, sourceIds:pending.operations[0].sourceIds }), ...pending.operations,
   ] }
   assert.equal(service.commit(revised, consumer).status, 'COMMITTED')
   assert.equal(listShort(db, scope).items.length, 18)
@@ -232,7 +233,7 @@ test('queue deduplicates source events, isolates scoped batches and reissues exp
   assert.deepEqual(reclaimed.events.map(x => x.id), [firstId])
   const stale = { scope, proposalId: randomUUID(), batchId: first.batchId, operations: [short('stale')] }
   assert.equal(service.commit(stale, consumer).status, 'LEASE_LOST')
-  const request = { scope, batchId: reclaimed.batchId, proposalId: randomUUID(), operations: [short('current')] }
+  const request = { scope, batchId: reclaimed.batchId, proposalId: randomUUID(), operations: [short('current', {sourceIds:[firstId]})] }
   assert.equal(service.commit(request, 'three').status, 'COMMITTED')
   assert.equal(enqueue(db, event), firstId)
   const next = pullBatch(db, { scope, consumerId: consumer })
@@ -256,7 +257,7 @@ test('owner corrections and assistant observations are processed in ordered, ind
   const batch = pullBatch(db, { scope, consumerId: consumer })
   assert.deepEqual(batch.events.map(row => row.authorRole), ['owner'])
   assert.equal(service.commit({ scope, batchId: batch.batchId, proposalId: randomUUID(),
-    operations: [fact('port', { expectedVersion: 1, data: { subject: '数据库', key: 'DB_PORT', value: '6433' } })]
+    operations: [fact('port', { sourceIds:[batch.events[0].id], expectedVersion: 1, data: { subject: '数据库', key: 'DB_PORT', value: '6433' } })]
   }, consumer).status, 'COMMITTED')
   const next = pullBatch(db, { scope, consumerId: consumer })
   assert.deepEqual(next.events.map(row => row.authorRole), ['worker'])

@@ -108,6 +108,39 @@ function migrateV1(db) {
   rebuildIndex(db)
 }
 
+// Keep this migration metadata-only. Transcript IO belongs to the offline repair command.
+function migrateV6(db) {
+  db.exec(schema)
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='transcript_ranges'").get() &&
+      !db.prepare("SELECT 1 FROM pragma_table_info('transcript_ranges') WHERE name='purposes'").get())
+    db.exec('ALTER TABLE transcript_ranges ADD COLUMN purposes INTEGER NOT NULL DEFAULT 1')
+  for (const [table, columns] of Object.entries({
+    memory_queue: ["origin_kind TEXT NOT NULL DEFAULT 'unknown'", "quotes TEXT NOT NULL DEFAULT '[]'", 'queued_at TEXT'],
+    short_items: [],
+    long_records: ['direct_sources TEXT'],
+  })) {
+    const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name))
+    for (const column of [...columns, 'observed_at TEXT', 'purposes INTEGER NOT NULL DEFAULT 1']) {
+      if (!existing.has(column.split(' ')[0])) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`)
+    }
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS organizer_sessions (
+      consumer_id TEXT PRIMARY KEY, scope TEXT NOT NULL, author_role TEXT NOT NULL,
+      batch_id TEXT NOT NULL, page TEXT, opened TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE IF NOT EXISTS memory_usage (
+      scope TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
+      memory_id TEXT NOT NULL, version INTEGER NOT NULL,
+      stage TEXT NOT NULL CHECK(stage IN ('recalled','opened','used','outcome')),
+      recorded_at TEXT NOT NULL, outcome_id INTEGER REFERENCES procedure_outcomes(id),
+      PRIMARY KEY(scope, session_id, run_id, memory_id, version, stage)
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX IF NOT EXISTS single_execution ON memory_usage(scope,session_id,run_id,memory_id,stage)
+      WHERE stage IN ('used','outcome');
+  `)
+}
+
 export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}) {
   if (!Number.isSafeInteger(busyTimeout) || busyTimeout < 0 || busyTimeout > 60000) {
     throw new RangeError('busyTimeout must be an integer between 0 and 60000')
@@ -118,9 +151,9 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
     db.exec(`PRAGMA busy_timeout = ${busyTimeout}`)
     const schemaVersion = db.prepare('PRAGMA user_version')
     const version = schemaVersion.get().user_version
-    if (version === 5) return db
-    if ([1,2,3,4].includes(version) && readOnly) throw new Error('Open the memory database for writing once to upgrade it')
-    if (![0,1,2,3,4].includes(version) || readOnly) throw new Error('Unsupported or uninitialized memory database')
+    if (version === 6) return db
+    if ([1,2,3,4,5].includes(version) && readOnly) throw new Error('Open the memory database for writing once to upgrade it')
+    if (![0,1,2,3,4,5].includes(version) || readOnly) throw new Error('Unsupported or uninitialized memory database')
     db.exec('PRAGMA journal_mode = WAL; BEGIN IMMEDIATE')
     switch (schemaVersion.get().user_version) {
       case 0:
@@ -155,12 +188,15 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
         db.exec('ALTER TABLE session_roles ADD COLUMN no_capture INTEGER NOT NULL DEFAULT 0')
         break
       case 5:
+        break
+      case 6:
         db.exec('COMMIT')
         return db
       default:
         throw new Error('Unsupported memory database version')
     }
-    db.exec('PRAGMA user_version = 5; COMMIT')
+    migrateV6(db)
+    db.exec('PRAGMA user_version = 6; COMMIT')
     return db
   } catch (error) {
     db.close()
@@ -168,12 +204,12 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
   }
 }
 
-export function listShort(db, scope) {
+export function listShort(db, scope, destination = 1) {
   // One statement gives both revision and list rows from the same SQLite snapshot.
   const rows = db.prepare(`SELECT rev, s.id, s.title, s.status, s.updated_at AS updatedAt
     FROM list_revisions AS r LEFT JOIN short_items AS s
-      ON s.scope=r.scope AND s.status IN ('open','done','expired')
-    WHERE r.scope=? ORDER BY s.updated_at DESC,s.id`).all(scope)
+      ON s.scope=r.scope AND s.status IN ('open','done','expired') AND (s.purposes & ?)<>0
+    WHERE r.scope=? ORDER BY s.updated_at DESC,s.id`).all(destination,scope)
   return {
     list_rev: rows[0]?.rev ?? 0,
     items: rows.filter(row => row.id !== null).map(({id, title, status, updatedAt}) =>
@@ -184,17 +220,18 @@ export function listShort(db, scope) {
 export function readShort(db, scope, id) {
   const row = db.prepare(`SELECT s.scope,s.id,s.title,s.status,s.version,
     s.author_role AS authorRole,s.updated_at AS updatedAt,s.expires_at AS expiresAt,
-    s.promoted_to AS promotedTo,b.body,b.sources
+    s.promoted_to AS promotedTo,b.body,b.sources,s.observed_at AS observedAt,s.purposes
     FROM short_items s JOIN short_bodies b USING(scope,id) WHERE scope=? AND id=?`).get(scope,id)
   return row ? {...row, sources: JSON.parse(row.sources)} : null
 }
 
 export function readLong(db, scope, id) {
-  const row = db.prepare(`SELECT scope,id,kind,title,data,context,valid_from AS validFrom,
-    valid_until AS validUntil,tags,sources,version,deleted,author_role AS authorRole,
-    updated_at AS updatedAt FROM long_records WHERE scope=? AND id=?`).get(scope,id)
-  return row ? {...row, data: JSON.parse(row.data), tags: JSON.parse(row.tags),
-    sources: JSON.parse(row.sources), deleted: Boolean(row.deleted)} : null
+  const row = db.prepare('SELECT * FROM long_records WHERE scope=? AND id=?').get(scope,id)
+  if (!row) return null
+  return {scope,id,kind:row.kind,title:row.title,data:JSON.parse(row.data),context:row.context,
+    validFrom:row.valid_from,validUntil:row.valid_until,tags:JSON.parse(row.tags),sources:JSON.parse(row.sources),
+    version:row.version,deleted:Boolean(row.deleted),authorRole:row.author_role,updatedAt:row.updated_at,
+    observedAt:row.observed_at ?? null,purposes:row.purposes ?? 1,directSources:JSON.parse(row.direct_sources ?? 'null')}
 }
 
 export function historyLong(db, scope, id) {
@@ -205,15 +242,17 @@ export function historyLong(db, scope, id) {
 // The caller holds BEGIN IMMEDIATE from handle resolution through this insert.
 export function recordProcedureOutcome(db, {scope, procedureId, procedureVersion, status, failedStep = null,
   outwardDone, detail = '', authorRole, sessionId}) {
-  db.prepare(`INSERT INTO procedure_outcomes
+  return db.prepare(`INSERT INTO procedure_outcomes
     (scope,procedure_id,procedure_version,status,failed_step,outward_done,detail,author_role,session_id,recorded_at)
     VALUES (?,?,?,?,?,?,?,?,?,?)`).run(scope, procedureId, procedureVersion, status, failedStep,
-      outwardDone == null ? null : Number(outwardDone), detail, authorRole, sessionId, new Date().toISOString())
+      outwardDone == null ? null : Number(outwardDone), detail, authorRole, sessionId, new Date().toISOString()).lastInsertRowid
 }
 
-export function listProcedureOutcomes(db, scope, id, limit = 3) {
+export function listProcedureOutcomes(db, scope, id, limit = 3, {role = null,version = null} = {}) {
   return db.prepare(`SELECT procedure_version AS procedureVersion, status, failed_step AS failedStep,
     outward_done AS outwardDone, detail, author_role AS authorRole, recorded_at AS recordedAt
-    FROM procedure_outcomes WHERE scope=? AND procedure_id=? ORDER BY id DESC LIMIT ?`)
-    .all(scope, id, limit).map(row => ({...row, outwardDone: row.outwardDone === null ? null : Boolean(row.outwardDone)}))
+    FROM procedure_outcomes WHERE scope=? AND procedure_id=? AND (? IS NULL OR author_role=?)
+      AND (? IS NULL OR procedure_version=?) ORDER BY id DESC LIMIT ?`)
+    .all(scope,id,role,role,version,version,limit)
+    .map(row => ({...row,outwardDone:row.outwardDone === null ? null : Boolean(row.outwardDone)}))
 }

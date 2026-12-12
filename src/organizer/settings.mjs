@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { CLOUD, LOCAL, RSI, CORTEX, TRAINING } from '../storage/policy.mjs'
 
 export function settings(env = process.env) {
   // PLUGIN_DATA is injected into MCP servers, but hooks and standalone daemons
@@ -11,8 +12,18 @@ export function settings(env = process.env) {
   if (!['subagent', 'daemon'].includes(mode)) throw new Error('Invalid MEMORY_MODE')
   const capacity = Number(env.MEMORY_CAPACITY || 18)
   if (!Number.isInteger(capacity) || capacity < 15 || capacity > 20) throw new Error('Invalid MEMORY_CAPACITY')
-  return { databaseFile: join(directory, 'memory.sqlite'), mode, capacity,
-    scope: env.MEMORY_SCOPE?.trim() || undefined, context: env.MEMORY_CONTEXT?.trim() || undefined }
+  const scope = env.MEMORY_SCOPE?.trim() || undefined
+  const recipient = env.MEMORY_RECIPIENT || 'cloud'
+  if (!['local','cloud'].includes(recipient)) throw new Error('Invalid MEMORY_RECIPIENT')
+  const grants = new Map([['local',LOCAL],['cloud',CLOUD],['rsi',RSI],['cortex',CORTEX],['training',TRAINING]])
+  let purposes = LOCAL
+  for (const token of (env.MEMORY_CAPTURE_PURPOSES || 'local').split(',').map(s => s.trim())) {
+    if (!grants.has(token)) throw new Error('Invalid MEMORY_CAPTURE_PURPOSES')
+    purposes |= grants.get(token)
+  }
+  if (purposes !== LOCAL && !scope) throw new Error('Shared capture requires MEMORY_SCOPE')
+  return { databaseFile: join(directory, 'memory.sqlite'), mode, capacity, scope, purposes,
+    destination: recipient === 'local' ? LOCAL : CLOUD, context: env.MEMORY_CONTEXT?.trim() || undefined }
 }
 
 export function scopeForSession(config, workspacePaths, conversationId) {

@@ -24,7 +24,7 @@ export function sandbox(t) {
   })
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !/^(MEMORY_|AGENT_MEMORY_|PLUGIN_|GEMINI_API_KEY$|OPENAI_API_KEY$|NODE_OPTIONS$)/i.test(name)))
-  return { dir, env: { ...env, PLUGIN_ROOT: root, PLUGIN_DATA: dir, MEMORY_DATA_DIR: dir } }
+  return { dir, env: { ...env, PLUGIN_ROOT: root, PLUGIN_DATA: dir, MEMORY_DATA_DIR: dir, MEMORY_RECIPIENT:'local' } }
 }
 
 export async function runScript(script, args, env, input = '') {

@@ -8,6 +8,7 @@
         "short_term_read": { "eager": true },
         "search": { "eager": true },
         "read": { "eager": true },
+        "report_use": { "eager": false },
         "report_outcome": { "eager": false }
       }
     }

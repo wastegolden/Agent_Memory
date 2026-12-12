@@ -23,7 +23,7 @@ test('task pre-registration preserves a reader binding, retires temporary captur
   const bind = db.prepare('INSERT INTO session_roles(conversationId,role,scope,seen_rev) VALUES (?,?,?,7)')
   bind.run(conversationId, 'reader', scope)
   db.prepare('INSERT INTO transcript_cursor VALUES (?,?,?,?,?,?,?,?)').run(scope, conversationId,'t','g','f',5,0,'s')
-  db.prepare('INSERT INTO transcript_ranges VALUES (?,?,?,?,?)').run(scope, conversationId,'g',5,'worker')
+  db.prepare('INSERT INTO transcript_ranges(scope,sourceSessionId,generation,endByte,authorRole) VALUES (?,?,?,?,?)').run(scope, conversationId,'g',5,'worker')
   const first = await runScript(cli, ['--workspace',workspace,'--db',file,'--context','preview','--conversation-id',conversationId], env)
   assert.equal(first.code, 0, first.stderr)
   const expected = {status:'OK', scope, conversationId}
@@ -67,7 +67,7 @@ test('a marker publication failure rolls back the reader flag and provisional cu
   onExit(t, () => db.close())
   db.prepare("INSERT INTO session_roles(conversationId,scope,role) VALUES (?,?,'reader')").run(conversationId,scope)
   db.prepare('INSERT INTO transcript_cursor VALUES (?,?,?,?,?,?,?,?)').run(scope,conversationId,'t','g','f',5,0,'s')
-  db.prepare('INSERT INTO transcript_ranges VALUES (?,?,?,?,?)').run(scope,conversationId,'g',5,'worker')
+  db.prepare('INSERT INTO transcript_ranges(scope,sourceSessionId,generation,endByte,authorRole) VALUES (?,?,?,?,?)').run(scope,conversationId,'g',5,'worker')
   writeFileSync(join(dir,'no-capture'), 'occupied')
   assert.throws(() => registerTaskSession({conversationId,scope,db:file}), e => ['ENOTDIR','ENOENT','EEXIST'].includes(e.code))
   assert.equal(session(db,conversationId).no_capture, 0)

@@ -23,8 +23,8 @@ test('export takes a read-only scoped snapshot and increments only the outcomes 
   const service = new CommitService(db)
   function commit(target, operations) {
     enqueue(db, {scope:target, sourceId:'seed', sourceSessionId:'runner', authorRole:'owner', text:'QUEUE_PRIVATE'})
-    const {batchId} = pullBatch(db, {scope:target,consumerId:'organizer'})
-    assert.equal(service.commit({scope:target,batchId,proposalId:'seed',operations},'organizer').status, 'COMMITTED')
+    const {batchId,events} = pullBatch(db, {scope:target,consumerId:'organizer'})
+    assert.equal(service.commit({scope:target,batchId,proposalId:'seed', operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))},'organizer').status, 'COMMITTED')
   }
   commit(scope, [proc, {...proc,expectedVersion:1,data:{...proc.data,steps:['new step']}},
     {...proc,id:'archived'}, {type:'long.remove',id:'archived',expectedVersion:1}, fact,
@@ -40,8 +40,10 @@ test('export takes a read-only scoped snapshot and increments only the outcomes 
     recordProcedureOutcome(db, {scope:target, procedureId:target === scope ? 'deploy' : 'FOREIGN_PRIVATE',
       procedureVersion:2, status:'failed', outwardDone, authorRole:'owner',sessionId:'runner'})
   }
-  const procedures = ['archived','deploy'].map(id => readLong(db,scope,id))
-  const history = ['archived','deploy'].flatMap(id => historyLong(db,scope,id))
+  const v1 = ({directSources,observedAt,purposes,sources,...record}) => ({...record,
+    sources:sources.map(({id,sourceId,sourceSessionId,authorRole}) => ({id,sourceId,sourceSessionId,authorRole}))})
+  const procedures = ['archived','deploy'].map(id => v1(readLong(db,scope,id)))
+  const history = ['archived','deploy'].flatMap(id => historyLong(db,scope,id).map(v1))
   db.close()
   const bytes = readFileSync(file)
   const modified = statSync(file,{bigint:true}).mtimeNs

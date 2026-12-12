@@ -179,15 +179,15 @@ test('PreInvocation summarizes long commits once, folds large or unsafe IDs, and
     data:{subject:'service', key:id, value:'private setting'}})
   function commit(...operations) {
     enqueue(db, {scope, authorRole:'owner', sourceId:randomUUID(), sourceSessionId:'seed', text:'private evidence'})
-    const {batchId} = pullBatch(db, {scope, consumerId:'organizer'})
-    const request = {scope,batchId,proposalId:randomUUID(),operations}
+    const {batchId,events} = pullBatch(db, {scope, consumerId:'organizer'})
+    const request = {scope,batchId,proposalId:randomUUID(), operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))}
     const result = service.commit(request,'organizer')
     assert.equal(result.status,'COMMITTED')
     assert.deepEqual(service.commit(request,'organizer'),result)
   }
   try {
     commit(proc)
-    assert.equal(injected(await pre()), 'Short-term memory (list_rev=0, organizer=subagent)\nid | title | status | updatedAt')
+    assert.equal(injected(await pre()), 'Short-term memory (list_rev=0, organizer=subagent). Use short_term_list for details.')
     assert.deepEqual(await pre(), {})
     commit(fact('db_port'), {...proc,expectedVersion:1})
     commit({...fact('db_port'),expectedVersion:1})
@@ -201,7 +201,8 @@ test('PreInvocation summarizes long commits once, folds large or unsafe IDs, and
     assert.deepEqual(await pre(), {})
     commit(...Array.from({length:20}, (_, i) => fact('setting-' + i)))
     assert.equal(injected(await pre()), 'Long memory rev=5: +20 / ~0 / -0')
-    commit(fact('unsafe\nprivate string'))
+    // Simulate a v5 change whose free-form identifier is already opaque.
+    db.exec("UPDATE long_revisions SET rev=6; INSERT INTO long_events VALUES ('hooks',6,0,'fact','#legacy','+',0,1)")
     assert.equal(injected(await pre()), 'Long memory rev=6: +1 / ~0 / -0')
     assert.doesNotMatch(JSON.stringify(db.prepare('SELECT * FROM long_events').all()), /private/)
     assert.deepEqual(await pre(), {})
@@ -266,9 +267,13 @@ test('a final Stop under a write lock preserves its exact byte range and origina
   await recovered.initialize()
   // Proof obtained after Stop must not elevate already captured provisional evidence.
   await recovered.call('short_term_list', {}, meta(provisional))
-  const worker = meta(randomUUID(), owner, true)
+  let worker = meta(randomUUID(), owner, true)
   const evidence = []
   for (let i = 0; i < clients.length; i++) {
+    if (i) {
+      assert.equal((await recovered.call('organizer_pull_batch',{},worker)).status,'FRESH_ORGANIZER_REQUIRED')
+      worker = meta(randomUUID(),owner,true)
+    }
     const { batch } = await recovered.call('organizer_pull_batch', {}, worker)
     assert.ok(batch)
     evidence.push(...batch.events)
@@ -298,7 +303,7 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
   await server.initialize()
   const principal = meta(root), worker = meta(child, root, true)
   const names = (await server.request('tools/list', { _meta: principal })).result.tools.map(tool => tool.name)
-  assert.deepEqual(names.sort(), [...mainTools, 'report_outcome', 'organizer_pull_batch', 'organizer_commit'].sort())
+  assert.deepEqual(names.sort(), [...mainTools, 'report_use', 'report_outcome', 'organizer_pull_batch', 'organizer_commit'].sort())
   const empty = await server.call('search', { text: 'release port' }, principal)
   assert.equal(empty.status, 'NO_EVIDENCE')
   assert.equal(empty.stop, true)
@@ -335,7 +340,7 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
   assert.equal(concurrent.filter(output => output.injectSteps).length, 1)
   const digest = injected(concurrent.find(output => output.injectSteps))
   assert.equal(digest.split(/\r?\n/).length, 1)
-  assert.match(digest, /Memory list_rev=1 \+ "check" "发布检查" \| Long memory rev=1: \+fact:port/)
+  assert.match(digest, /Memory list_rev=1 \+1 .*short_term_list.*Long memory rev=1: \+fact:port/)
   assert.ok(!digest.includes('43210'))
   assert.ok(digest.includes('+'))
   assert.ok(!digest.includes(evidence))
@@ -366,7 +371,7 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
   assert.equal(invalid.isError,true)
 
   // Same workspace and stdio transport, different registered conversation.
-  assert.match(injected(await hook(settings, { ...base, conversationId: other })), /发布检查/)
+  assert.doesNotMatch(injected(await hook(settings, { ...base, conversationId: other })), /发布检查/)
   assert.equal((await server.call('read', { handle }, meta(other))).status, 'INVALID_HANDLE')
   assert.equal((await alternate.call('read', {handle:override.results[0].handle}, meta(other))).status, 'INVALID_HANDLE')
   const unrelated = randomUUID()
@@ -388,6 +393,8 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
   assert.notEqual(next.events[0].id, sourceIds[0])
   const existing = next.current.short.find(row => row.id === 'check')
   assert.equal(existing.version, 1)
+  const detail = await server.call('organizer_pull_batch',{batchId:next.batchId,kind:'short',id:existing.id,version:1},worker)
+  assert.equal(detail.detail.body,evidence)
   assert.equal((await server.call('organizer_commit', {
     batchId: next.batchId, proposalId: randomUUID(), operations: [
       { type: 'short.put', id: existing.id, expectedVersion: existing.version, title: '发布复核',
@@ -405,7 +412,7 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
     ],
   }, worker)).status, 'COMMITTED')
   const removed = injected(await hook(settings, { ...base, invocationNum: 5 }))
-  assert.match(removed, /- .*check/)
+  assert.match(removed, /-1 .*short_term_list/)
   assert.deepEqual(await hook(settings, { ...base, invocationNum: 6 }), {})
 
   // A nested agent's delegated prompt resembles user input in the transcript.
@@ -416,10 +423,13 @@ test('Antigravity hooks, organizer and two main sessions share a scoped memory d
   await hook(settings, nested)
   await server.call('short_term_list', {}, meta(delegated, root))
   await hook(settings, { ...nested, terminationReason: 'model_stop', fullyIdle: true })
-  const lower = (await server.call('organizer_pull_batch', {}, worker)).batch
+  assert.equal((await server.call('organizer_pull_batch',{},worker)).status,'FRESH_ORGANIZER_REQUIRED')
+  const fresh = meta(randomUUID(),root,true)
+  const lower = (await server.call('organizer_pull_batch', {}, fresh)).batch
+  assert.deepEqual(lower.current.long,[])
   assert.equal(lower.events[0].authorRole, 'worker')
   const refused = await server.call('organizer_commit', { batchId: lower.batchId, proposalId: randomUUID(),
-    operations: [{ type: 'long.remove', id: 'port', expectedVersion: 1, sourceIds: [lower.events[0].id] }] }, worker)
+    operations: [{ type: 'long.remove', id: 'port', expectedVersion: 1, sourceIds: [lower.events[0].id] }] }, fresh)
   assert.equal(refused.status, 'FORBIDDEN')
   assert.equal((await server.call('read', { handle }, principal)).record.data.value, 43210)
 })

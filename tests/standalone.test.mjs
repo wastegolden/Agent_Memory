@@ -41,6 +41,6 @@ test('installed production entries start without core, package.json, npm or thir
   const [, reply] = run('antigravity/mcp.mjs', requests.map(x => JSON.stringify({ jsonrpc: '2.0', ...x })).join('\n'))
   assert.equal(reply.result.structuredContent.status, 'NO_EVIDENCE')
   const [daemon] = run('organizer/daemon.mjs', '', { MEMORY_MODE: 'daemon', MEMORY_API_STYLE: 'openai',
-    MEMORY_API_BASE_URL: 'https://service.invalid/v1', MEMORY_API_MODEL: 'fixture' }, '--once')
+    MEMORY_API_BASE_URL: 'http://127.0.0.1:11434/v1', MEMORY_API_MODEL: 'fixture' }, '--once')
   assert.deepEqual(daemon, { status: 'IDLE' })
 })
