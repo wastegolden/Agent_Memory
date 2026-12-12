@@ -12,7 +12,7 @@ const string = { type: 'string', minLength: 1 }
 const runId = {...string,maxLength:128}
 const schema = (properties = {}, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const tools = [
+const tools = process.env.MEMORY_ORGANIZER_CHILD === '1' ? [] : [
   { name: 'short_term_list', description: 'List the current scoped short-term directory.', inputSchema: schema() },
   { name: 'short_term_read', description: 'Read a scoped short-term item by ID.', inputSchema: schema({ id: string }) },
   { name: 'search', description: 'Search for short titles and session-bound handles. On REFINE_QUERY, search one specific term at a time. Stop on NO_EVIDENCE.',
@@ -143,10 +143,12 @@ try {
       const protocolVersion = versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0]
       initialized = true
       send(id, { result: { protocolVersion, capabilities: { tools: {} },
-        serverInfo: { name: 'agent-memory', version: '0.2.0' } } })
+        serverInfo: { name: 'agent-memory', version: '0.3.0' } } })
     } else if (method === 'ping') send(id, { result: {} })
     else if (!initialized) fail(id, -32002, 'Server not initialized')
-    else if (method === 'tools/list') send(id, { result: { tools } })
+    else if (method === 'tools/list') send(id, { result: {
+      tools:config.mode === 'daemon' ? tools.filter(tool => !tool.name.startsWith('organizer_')) : tools,
+    } })
     else if (method === 'tools/call') {
       const tool = tools.find(entry => entry.name === params?.name)
       if (!tool) { fail(id, -32602, 'Unknown tool'); continue }

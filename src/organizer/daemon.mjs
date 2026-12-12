@@ -7,9 +7,10 @@ import { detailKey, organizerDetail, pullForOrganizer } from './contract.mjs'
 import { deferBatch, pendingScopes } from './queue.mjs'
 import { settings } from './settings.mjs'
 import { providerConfig, propose } from './provider.mjs'
+import { agySession } from './agy.mjs'
 import { backlog, maintain } from './maintenance.mjs'
 
-export async function runDaemon({env = process.env, once = false, signal, onRound} = {}) {
+export async function runDaemon({env = process.env, once = false, auto = false, signal, onRound} = {}) {
   const config = settings(env)
   if (config.mode !== 'daemon') throw new Error('Set MEMORY_MODE=daemon to run this consumer')
   const provider = providerConfig(env)
@@ -17,12 +18,29 @@ export async function runDaemon({env = process.env, once = false, signal, onRoun
   const db = openDatabase(config.databaseFile)
   const service = new CommitService(db,{capacity:config.capacity,destination,isolated:true})
   const consumerId = 'daemon-' + randomUUID()
+  let renewAt = 0, idleSince = Date.now()
   try {
     do {
       let scopes
       const captured = new Map()
-      try { scopes = pendingScopes(db,{scope:config.scope,destination,captured}) }
-      catch (error) {
+      try {
+        // Several work conversations can wake the same consumer. Only its owner opens agy.
+        const now = Date.now()
+        if (provider.style === 'agy' && renewAt &&
+            !db.prepare('SELECT 1 FROM organizer_daemons WHERE scope=? AND consumer_id=?').get(config.scope,consumerId)) break
+        if (provider.style === 'agy' && now >= renewAt) {
+          const lease = db.prepare(`INSERT INTO organizer_daemons VALUES(?,?,?)
+            ON CONFLICT(scope) DO UPDATE SET consumer_id=excluded.consumer_id,active_until=excluded.active_until
+            WHERE consumer_id=excluded.consumer_id OR active_until<=?`)
+            .run(config.scope,consumerId,now+120_000,now)
+          if (!lease.changes) return {status:'BUSY'}
+          renewAt = now+20_000
+        }
+        scopes = pendingScopes(db,{scope:config.scope,destination,captured})
+        if (scopes.length) idleSince = now
+        if (auto && now-idleSince >= 600_000 && !db.prepare(`SELECT 1 FROM memory_queue
+          WHERE done=0 AND scope=? AND (purposes & ?)<>0 LIMIT 1`).get(config.scope,destination)) break
+      } catch (error) {
         if ((error.errcode & 255) !== 5 || once) throw error
         await sleep(2_000,undefined,{signal})
         continue
@@ -37,8 +55,10 @@ export async function runDaemon({env = process.env, once = false, signal, onRoun
         try {
           metrics.before = backlog(db,scope)
           metrics.expired = maintain(db,scope).expired
-          batch = pullForOrganizer(db,{scope,consumerId,context:config.context,destination,groupByRole:true,metrics})
+          batch = pullForOrganizer(db,{scope,consumerId,context:config.context,destination,groupByRole:true,
+            schedule:once ? undefined : config.schedule,metrics})
           if (batch) {
+            if (provider.style === 'agy') provider.session ??= agySession(provider.model)
             const deadline = AbortSignal.timeout(90_000)
             const timeout = signal ? AbortSignal.any([signal,deadline]) : deadline
             const opened = []
@@ -62,8 +82,9 @@ export async function runDaemon({env = process.env, once = false, signal, onRoun
             metrics.completed = batch.events.length
           }
         } catch (error) {
-          if (signal?.aborted) throw error
           if (batch) deferBatch(db,batch.batchId,consumerId)
+          await provider.session?.discard()
+          if (signal?.aborted) throw error
           // Model output, URLs, paths and raw parser errors stay out of logs.
           const reason = /^Organizer commit [A-Z_]+$/.test(error.message) ? error.message : 'Organizer batch pending for retry'
           metrics.error = reason
@@ -80,20 +101,36 @@ export async function runDaemon({env = process.env, once = false, signal, onRoun
       }
       if (!signal?.aborted) await sleep(2_000,undefined,{signal})
     } while (!signal?.aborted)
-  } finally { db.close() }
+  } finally {
+    if (provider.style === 'agy')
+      db.prepare('DELETE FROM organizer_daemons WHERE scope=? AND consumer_id=?').run(config.scope,consumerId)
+    db.close()
+    await provider.session?.close()
+  }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+async function main() {
+  if (process.argv.includes('--stop')) {
+    const config = settings()
+    if (!config.scope) throw Error('A scope is required')
+    const db = openDatabase(config.databaseFile)
+    const stopped = db.prepare('DELETE FROM organizer_daemons WHERE scope=?').run(config.scope).changes
+    db.close()
+    return {status:stopped ? 'STOP_REQUESTED' : 'IDLE'}
+  }
   const stop = new AbortController()
   process.once('SIGTERM', () => stop.abort())
   process.once('SIGINT', () => stop.abort())
   const once = process.argv.includes('--once')
-  runDaemon({once,signal:stop.signal,onRound:reports => {
-    if (!once || reports.some(r => r.error)) console.error(JSON.stringify({scopes:reports}))
-  }})
+  return runDaemon({once,auto:process.argv.includes('--auto'),signal:stop.signal,onRound:reports => {
+    if (reports.some(r => r.error || (!once && !r.waiting))) console.error(JSON.stringify({scopes:reports}))
+  }}).catch(error => { if (!stop.signal.aborted) throw error })
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main()
     .then(result => { if (result) console.log(JSON.stringify(result)) })
-    .catch(error => {
-      if (stop.signal.aborted) return
+    .catch(() => {
       // JSON parser errors may quote model-produced text.
       console.error('Organizer unavailable. Check mode, endpoint, scope and permissions.')
       process.exitCode = 1

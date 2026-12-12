@@ -13,7 +13,7 @@ agy plugin install .
 agy plugin list --json
 ```
 
-0.2.0 使用 SQLite **v6**。首次可写打开会自动升级 v1～v5。只读入口遇到旧库会提示升级。旧版插件无法直接使用 v6。
+0.3.0 使用 SQLite **v7**。首次可写打开会自动升级 v1～v6。只读入口遇到旧库会提示升级。旧版插件无法直接使用 v7。**默认整理模式改为 daemon**。尚未配置后台模型时，采集边界会保存在本机，等待消费者读取。需要延续旧行为时显式设置 `MEMORY_MODE=subagent`。
 
 1. 停止旧 daemon、Hook 和常驻 MCP 的写入。对 `MEMORY_DATA_DIR` 做一致备份，保留 WAL、`pending-stops`、`no-capture` 以及游标指向的原始转录。保留旧插件版本。
 2. 先在隔离副本运行以下命令。`release` 为示例范围。范围名称可从数据库的 `SELECT DISTINCT scope FROM memory_queue` 和 `transcript_cursor` 查询。升级只需一次，回填按范围运行。
@@ -45,9 +45,29 @@ node experiments/replay.mjs --db ./copy/memory.sqlite
 
 宿主可通过 Hook 的显式根 ID、可信启动器或 MCP 元数据确认根会话。标准 Hook 字段不保证提供根 ID，缺少证明时请在首次 Stop 前调用 `short_term_list`。早期采集的证据保留原权限。模型回复最高为 `worker`。[Antigravity Hook 字段](https://antigravity.google/docs/hooks/)
 
-## 整理与观测
+## 专用 agy 会话
 
-默认 `MEMORY_MODE=subagent`。宿主按需调用 `memory-organizer`。首次 Hook 仅提示清单版本及模式，后续按修订发送变化摘要。子代理按同一权限连续消费，遇到 `FRESH_ORGANIZER_REQUIRED` 由新的整理会话接手。
+在启动 Antigravity 的环境里配置以下变量。示例仅适用于允许向已登录 agy 账户发送新证据的工作范围。为互不共享记忆的工作区分别设置 `MEMORY_SCOPE`。CLI 需在 PATH 中，支持[连续多轮输入](https://antigravity.google/docs/cli/headless/)和自定义主角色。
+
+```powershell
+$env:MEMORY_MODE = 'daemon'
+$env:MEMORY_API_STYLE = 'agy'
+$env:MEMORY_SCOPE = 'example-project'
+$env:MEMORY_ALLOW_CLOUD = '1'
+$env:MEMORY_CAPTURE_PURPOSES = 'local,cloud'
+agy
+```
+
+插件在 SessionStart 或 Stop 唤起后台进程。同一范围共用一个整理器，前台继续通过 MCP 检索。无待办时不调用模型，自动进程空闲约 10 分钟后退出。`MEMORY_API_MODEL` 可指定 agy 模型。宿主和后台使用同一账号时仍消耗该账号额度。旧数据的用途位保持原值，本机专用证据只能交给本机模型。
+
+- 普通事件从最早入队时间起等 300 秒。前台忙时可延后至队首等待 600 秒。`MEMORY_BATCH_SECONDS` 和 `MEMORY_MAX_WAIT_SECONDS` 支持 0～86400 的整数，后者须大于或等于前者。排队、模型耗时和失败重试另计。
+- 用户原话以“请记住”“更正”“请忘记”等明确请求开头时，单独优先领取，到期重试保留优先级。正在处理的批次继续执行。优先级不改变证据权限。提交前不能保证下一次查询可见。
+- `MEMORY_AUTOSTART=0` 关闭自动启动。`node src/organizer/daemon.mjs --stop` 请求当前固定范围的 agy 整理器在本批后退出。升级时先退出仍在触发 Hook 的宿主。停用自动启动后也可手动运行同一入口，`--once` 跳过合批等待并按范围各处理一批。
+- `node src/organizer/maintenance.mjs --scope example-project` 查看积压。需要现场诊断时可用手动运行的 daemon 查看各批次指标。agy 会依据自身策略留存独立会话记录。撤销记忆会将对应版本标记为删除，历史和原始对话仍会保留。
+
+## 其他整理方式
+
+兼容模式 `MEMORY_MODE=subagent` 由宿主按需调用 `memory-organizer`。子代理按同一权限连续消费，遇到 `FRESH_ORGANIZER_REQUIRED` 由新的整理会话接手。
 
 后台消费时，在宿主和独立进程中设置 `MEMORY_MODE=daemon`。以下 PowerShell 示例使用本机 OpenAI 兼容端点，模型名和端口按本机服务配置。
 
@@ -61,7 +81,7 @@ node src/organizer/daemon.mjs --once
 
 省略 `--once` 后常驻。每轮对每个可领取范围各处理一批。单批共享 90 秒模型调用期限与 120 秒租约。失败批先等待 30 秒，连续失败时延迟翻倍，最长一小时。统计包含 Stop、未读字节、队列、最老等待、重试、净消化、扫描字节、请求体字节和模型输入字节。字节数无法直接换算为计费 token。
 
-`MEMORY_API_STYLE` 支持 `openai`、`gemini` 和 `claude`。HTTP 通过 `MEMORY_API_KEY` 可选鉴权。非回环 HTTP 服务必须使用 HTTPS。远程 HTTP 和一次性 Claude CLI 都需要 `MEMORY_ALLOW_CLOUD=1` 及固定范围，且仅能领取已有 `cloud` 授权的事件。CLI 需要本机已登录的 `claude`，每次使用空工作目录，禁用工具、MCP、Hook、技能与会话持久化。接收端自身的保留策略独立于插件。
+其他 `MEMORY_API_STYLE` 取值为 `openai`、`gemini` 和 `claude`，需单独运行 daemon，默认可立即领取。HTTP 通过 `MEMORY_API_KEY` 可选鉴权。非回环 HTTP 服务必须使用 HTTPS。远程 HTTP 和一次性 Claude CLI 都需要 `MEMORY_ALLOW_CLOUD=1` 及固定范围，且仅能领取已有 `cloud` 授权的事件。Claude CLI 使用本机已登录的 `claude`，每次使用空工作目录，禁用工具、MCP、Hook、技能与会话持久化。
 
 ## 读取和反馈
 
@@ -88,4 +108,4 @@ agy plugin validate --strict --json .
 
 本机 `export.mjs` 保留 v1 程序、历史、执行回执及转录游标，含本机路径。`--since-outcome-id` 只筛选回执。两个导出入口均可用 `--purpose rsi` 获取限用途快照，省略转录游标、来源、会话值与反馈详情。请勿将本机快照发布到仓库。
 
-开发依赖用于上游 J2 测试。插件可独立运行。[架构与实验](./DESIGN.md) · [插件管理](https://antigravity.google/docs/marketplace/)
+`npm test` 使用离线夹具。`node --test experiments/agy-live.mjs` 会在临时库内用真实 agy 账户处理合成偏好和普通消息，消耗模型额度，包含完整 5 分钟等待。开发依赖仅用于上游 J2 测试。插件可独立运行。[架构与实验](./DESIGN.md) · [插件管理](https://antigravity.google/docs/marketplace/)

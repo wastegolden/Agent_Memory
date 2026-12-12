@@ -3,5 +3,5 @@
   "name": "agent-memory",
   "displayName": "Agent Memory",
   "description": "Scoped short-term task memory and source-backed retrieval of facts and procedures.",
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

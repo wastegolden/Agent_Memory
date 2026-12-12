@@ -151,11 +151,12 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
     db.exec(`PRAGMA busy_timeout = ${busyTimeout}`)
     const schemaVersion = db.prepare('PRAGMA user_version')
     const version = schemaVersion.get().user_version
-    if (version === 6) return db
-    if ([1,2,3,4,5].includes(version) && readOnly) throw new Error('Open the memory database for writing once to upgrade it')
-    if (![0,1,2,3,4,5].includes(version) || readOnly) throw new Error('Unsupported or uninitialized memory database')
+    if (version === 7) return db
+    if ([1,2,3,4,5,6].includes(version) && readOnly) throw new Error('Open the memory database for writing once to upgrade it')
+    if (![0,1,2,3,4,5,6].includes(version) || readOnly) throw new Error('Unsupported or uninitialized memory database')
     db.exec('PRAGMA journal_mode = WAL; BEGIN IMMEDIATE')
-    switch (schemaVersion.get().user_version) {
+    const lockedVersion = schemaVersion.get().user_version
+    switch (lockedVersion) {
       case 0:
         db.exec(schema)
         initQueue(db)
@@ -188,15 +189,24 @@ export function openDatabase(file, { readOnly = false, busyTimeout = 3000 } = {}
         db.exec('ALTER TABLE session_roles ADD COLUMN no_capture INTEGER NOT NULL DEFAULT 0')
         break
       case 5:
-        break
       case 6:
+        break
+      case 7:
         db.exec('COMMIT')
         return db
       default:
         throw new Error('Unsupported memory database version')
     }
-    migrateV6(db)
-    db.exec('PRAGMA user_version = 6; COMMIT')
+    if (lockedVersion < 6) migrateV6(db)
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('memory_queue') WHERE name='urgent'").get())
+      db.exec('ALTER TABLE memory_queue ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0')
+    db.exec(`CREATE TABLE IF NOT EXISTS foreground_activity (
+      conversation_id TEXT PRIMARY KEY, scope TEXT NOT NULL, active_until INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS organizer_daemons (
+      scope TEXT PRIMARY KEY, consumer_id TEXT NOT NULL, active_until INTEGER NOT NULL
+    );
+    PRAGMA user_version = 7; COMMIT`)
     return db
   } catch (error) {
     db.close()

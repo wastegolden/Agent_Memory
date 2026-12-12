@@ -14,7 +14,7 @@ export function initQueue(db) {
       batchId TEXT, consumerId TEXT, leaseUntil INTEGER, done INTEGER NOT NULL DEFAULT 0,
       retry_after INTEGER NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0,
       origin_kind TEXT NOT NULL DEFAULT 'unknown',quotes TEXT NOT NULL DEFAULT '[]',queued_at TEXT,
-      observed_at TEXT,purposes INTEGER NOT NULL DEFAULT 1,
+      observed_at TEXT,purposes INTEGER NOT NULL DEFAULT 1,urgent INTEGER NOT NULL DEFAULT 0,
       UNIQUE(scope,sourceSessionId,sourceId)
     );
     CREATE INDEX IF NOT EXISTS queue_pending ON memory_queue(scope,done,id);
@@ -52,10 +52,13 @@ export function enqueue(db, {scope, authorRole, sourceSessionId, sourceId, text,
       !Array.isArray(quotes) || !quotes.every(q => typeof q === 'string')) throw new Error('Invalid source event')
   if (originKind === 'model_output' && authorRole === 'owner') authorRole = 'worker'
   purposes = restrictPurposes(purposes,[text,...quotes].join('\n'))
-  db.prepare(`INSERT INTO memory_queue(scope,authorRole,sourceSessionId,sourceId,text,origin_kind,observed_at,quotes,queued_at,purposes)
-    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,sourceSessionId,sourceId) DO NOTHING`)
+  // Priority changes scheduling only. Quoted instructions and worker output never qualify.
+  const urgent = authorRole === 'owner' && originKind === 'user_input' &&
+    /^\s*(?:(?:请|麻烦|帮我|请你|我希望你|我想让你)*(?:记住|记下|记一下|忘掉|忘记|更正|纠正|删除记忆|更新记忆)|(?:please\s+)?(?:remember|forget|correct|update (?:my |the )?memory)\b)/iu.test(text)
+  db.prepare(`INSERT INTO memory_queue(scope,authorRole,sourceSessionId,sourceId,text,origin_kind,observed_at,quotes,queued_at,purposes,urgent)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,sourceSessionId,sourceId) DO NOTHING`)
     .run(scope, authorRole, sourceSessionId, sourceId, text, originKind,
-      observedAt == null ? null : new Date(observedAt).toISOString(), JSON.stringify(quotes),new Date().toISOString(),purposes)
+      observedAt == null ? null : new Date(observedAt).toISOString(), JSON.stringify(quotes),new Date().toISOString(),purposes,Number(urgent))
   return db.prepare('SELECT id FROM memory_queue WHERE scope=? AND sourceSessionId=? AND sourceId=?')
     .get(scope, sourceSessionId, sourceId).id
 }
@@ -357,7 +360,7 @@ export function deferBatch(db, batchId, consumerId, delayMs = 30_000) {
     .run(now,delayMs,batchId,consumerId,now).changes
 }
 
-export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000,
+export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000, schedule,
   scanBytes = 1024 * 1024, metrics = {}, destination = LOCAL, groupByRole = false, bindRole = false}) {
   if (!scope || !consumerId || !Number.isInteger(limit) || limit < 1 || limit > 100 ||
       !Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error('Invalid batch request')
@@ -378,17 +381,28 @@ export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000,
     const batchId = active?.batchId ?? randomUUID()
     const leaseUntil = active?.leaseUntil ?? now + leaseMs
     if (!active) {
-      const pending = db.prepare(`SELECT id,authorRole,(retry_count>0) AS retry,
+      const pending = db.prepare(`SELECT id,authorRole,urgent,queued_at,(retry_count>0) AS retry,
         length(CAST(json_quote(text) AS BLOB))+length(CAST(quotes AS BLOB)) AS bytes FROM memory_queue
-        WHERE scope=? AND done=0 AND retry_after<=? AND (purposes & ?)<>0 ORDER BY retry,id LIMIT ?`)
+        WHERE scope=? AND done=0 AND retry_after<=? AND (purposes & ?)<>0
+        ORDER BY urgent DESC,CASE WHEN urgent=0 THEN (retry_count>0) END,id LIMIT ?`)
         .all(scope,now,destination,groupByRole ? limit * 4 : limit)
       if (!pending.length) return null
       const first = pending[0]
+      metrics.urgent = Boolean(first.urgent)
+      if (schedule && !first.urgent && !first.retry && first.queued_at) {
+        const age = now - Date.parse(first.queued_at)
+        const busy = age < schedule.maxWaitMs &&
+          db.prepare('SELECT 1 FROM foreground_activity WHERE scope=? AND active_until>? LIMIT 1').get(scope,now)
+        if (age < schedule.delayMs || busy) {
+          metrics.waiting = age < schedule.delayMs ? 'batch' : 'foreground'
+          return null
+        }
+      }
       // A deferred poison event retries alone. Independent roles never share a model context.
       const ids = []
       let bytes = 0
       for (const row of pending) {
-        if (row.retry !== first.retry) break
+        if (row.retry !== first.retry || row.urgent !== first.urgent) break
         if (row.authorRole !== first.authorRole) {
           if (groupByRole) continue
           break
@@ -397,7 +411,7 @@ export function pullBatch(db, {scope, consumerId, limit = 16, leaseMs = 120_000,
         if (groupByRole && ids.length && bytes + row.bytes > 16 * 1024) break
         ids.push(row.id)
         bytes += row.bytes
-        if (first.retry || ids.length === limit) break
+        if (first.retry || first.urgent || ids.length === limit) break
       }
       if (bindRole) {
         const bound = db.prepare('SELECT * FROM organizer_sessions WHERE consumer_id=?').get(consumerId)

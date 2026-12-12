@@ -18,7 +18,7 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
     const {dir} = sandbox(t)
     const file = join(dir, 'memory.sqlite')
     const db = openDatabase(file)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7)
     db.exec(`DROP TABLE procedure_outcomes; DROP TABLE long_revisions; DROP TABLE long_events;
       DROP INDEX procedures_by_scope; DROP INDEX procedure_history_by_scope;
       ALTER TABLE session_roles DROP COLUMN seen_long_rev;
@@ -39,7 +39,7 @@ for (const [legacyVersion, hasOutcomes] of [[2,false],[2,true],[3,true]]) {
     assert.throws(() => openDatabase(file, {readOnly: true}), /upgrade/)
     const upgraded = openDatabase(file)
     onExit(t, () => upgraded.close())
-    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 6)
+    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 7)
     assert.equal(upgraded.prepare('SELECT rev FROM list_revisions WHERE scope=?').get(scope).rev, 8)
     assert.deepEqual(upgraded.prepare('SELECT * FROM procedure_outcomes ORDER BY id').all(), outcomes)
     assert.deepEqual(upgraded.prepare('SELECT seen_rev,seen_long_rev FROM session_roles ORDER BY conversationId').all()
@@ -72,7 +72,7 @@ test('v4 read-only requires an upgrade; a writer only adds no_capture and keeps 
   upgrade.close()
   const reader = openDatabase(file, {readOnly:true})
   onExit(t, () => reader.close())
-  assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 6)
+  assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 7)
   assert.deepEqual(reader.prepare('PRAGMA table_info(session_roles)').all(), freshColumns)
   assert.deepEqual({...reader.prepare('SELECT * FROM session_roles').get()},
     {conversationId:'root', role:'owner', scope, seen_rev:8, snapshot:'[]', seen_long_rev:4, no_capture:0})

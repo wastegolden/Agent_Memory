@@ -8,7 +8,7 @@ export function settings(env = process.env) {
   // also need the same default without having to discover a running host.
   const directory = env.MEMORY_DATA_DIR || join(homedir(), '.agent-memory')
   if (!isAbsolute(directory)) throw new Error('MEMORY_DATA_DIR must be absolute')
-  const mode = env.MEMORY_MODE || 'subagent'
+  const mode = env.MEMORY_MODE || 'daemon'
   if (!['subagent', 'daemon'].includes(mode)) throw new Error('Invalid MEMORY_MODE')
   const capacity = Number(env.MEMORY_CAPACITY || 18)
   if (!Number.isInteger(capacity) || capacity < 15 || capacity > 20) throw new Error('Invalid MEMORY_CAPACITY')
@@ -22,7 +22,14 @@ export function settings(env = process.env) {
     purposes |= grants.get(token)
   }
   if (purposes !== LOCAL && !scope) throw new Error('Shared capture requires MEMORY_SCOPE')
-  return { databaseFile: join(directory, 'memory.sqlite'), mode, capacity, scope, purposes,
+  const dedicated = mode === 'daemon' && env.MEMORY_API_STYLE === 'agy'
+  const batchSeconds = Number(env.MEMORY_BATCH_SECONDS ?? (dedicated ? 300 : 0))
+  const maxWaitSeconds = Number(env.MEMORY_MAX_WAIT_SECONDS ?? (dedicated ? Math.max(batchSeconds,600) : batchSeconds))
+  if (![batchSeconds,maxWaitSeconds].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 86400) ||
+      maxWaitSeconds < batchSeconds) throw new Error('Invalid memory scheduling interval')
+  const schedule = {delayMs:batchSeconds*1000,maxWaitMs:maxWaitSeconds*1000}
+  const autoStart = dedicated && !!scope && env.MEMORY_ALLOW_CLOUD === '1' && env.MEMORY_AUTOSTART !== '0'
+  return { databaseFile: join(directory, 'memory.sqlite'), mode, capacity, scope, purposes, schedule, autoStart,
     destination: recipient === 'local' ? LOCAL : CLOUD, context: env.MEMORY_CONTEXT?.trim() || undefined }
 }
 

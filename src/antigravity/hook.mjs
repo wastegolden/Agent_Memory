@@ -1,4 +1,6 @@
 import { existsSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { openDatabase, listShort } from '../storage/database.mjs'
 import { captureStop } from '../organizer/queue.mjs'
@@ -32,6 +34,12 @@ function handleHook(db, config, input, event) {
     current = session(db,id)
   }
   if (event === 'stop') return stop(db, config, input, current)
+  if (event === 'pre' && config.mode === 'daemon' && config.schedule.maxWaitMs > config.schedule.delayMs &&
+      !input.parentConversationId && !input.agentName && !input.subagentDescriptor && !current.no_capture &&
+      current.role !== 'organizer') {
+    db.prepare('INSERT OR REPLACE INTO foreground_activity VALUES(?,?,?)')
+      .run(id,current.scope,Date.now()+config.schedule.maxWaitMs)
+  }
   if (current.role === 'organizer' || (event === 'start' && current.seen_rev >= 0)) return {}
   const resume = input.compacted === true || input.resumed === true
   // Both revision counters, the directory and its change log share one read snapshot.
@@ -129,21 +137,34 @@ async function run() {
   const event = args.length === 0 ? inferred : args.length === 2 && args[0] === '--event' ? args[1] : undefined
   if (!['start','pre','stop'].includes(event)) throw new Error('Invalid hook event')
   const config = settings()
-  let db
+  let db, handled = false
   try {
     db = openDatabase(config.databaseFile, { busyTimeout: 25 })
-    return handleHook(db, config, input, event)
+    const result = handleHook(db, config, input, event)
+    handled = true
+    // Publish Stop with its original authority before competing for a write lock.
+    if (event === 'stop' && input.conversationId && config.mode === 'daemon' &&
+        config.schedule.maxWaitMs > config.schedule.delayMs)
+      db.prepare('DELETE FROM foreground_activity WHERE conversation_id=?').run(input.conversationId)
+    if (config.autoStart && (event === 'start' || event === 'stop') &&
+        !db.prepare('SELECT 1 FROM organizer_daemons WHERE scope=? AND active_until>?').get(config.scope,Date.now())) {
+      const daemon = fileURLToPath(new URL('../organizer/daemon.mjs',import.meta.url))
+      const child = spawn(process.execPath,[daemon,'--auto'],{detached:true,windowsHide:true,stdio:'ignore'})
+      child.on('error',() => process.stderr.write('agent-memory: daemon unavailable\n'))
+      child.unref()
+    }
+    return result
   } catch (error) {
     if ((error.errcode & 255) !== 5) throw error
     // If even the database could not open, preserve the boundary at worker authority.
-    return event === 'stop' ? stop(config.databaseFile, config, input, null) : {}
+    return !handled && event === 'stop' ? stop(config.databaseFile, config, input, null) : {}
   } finally {
     db?.close()
   }
 }
 
 // A plugin fault must not cancel a host model turn. Keep transcript data and local paths out of diagnostics.
-const result = await run().catch(() => {
+const result = process.env.MEMORY_ORGANIZER_CHILD === '1' ? {} : await run().catch(() => {
   process.stderr.write('agent-memory: hook unavailable\n')
   return {}
 })

@@ -8,7 +8,8 @@ export function providerConfig(env) {
   const style = env.MEMORY_API_STYLE || 'openai'
   const model = env.MEMORY_API_MODEL
   const cloud = env.MEMORY_ALLOW_CLOUD === '1' && env.MEMORY_SCOPE?.trim()
-  if (style === 'claude' && cloud) return {style,model,destination:CLOUD}
+  if ((style === 'claude' || style === 'agy') && cloud)
+    return {style,model,destination:CLOUD,scope:cloud}
   if (!['openai','gemini'].includes(style) || !model || !env.MEMORY_API_BASE_URL)
     throw new Error('Configure a local API or explicitly authorize the cloud backend for one scope')
   const base = new URL(env.MEMORY_API_BASE_URL)
@@ -50,12 +51,19 @@ async function runCli(input,instructions,model,signal) {
   } finally { rmSync(cwd,{recursive:true,force:true}) }
 }
 
-export async function propose(batch, {style,model,base,key}, signal, metrics, details) {
+export async function propose(batch, provider, signal, metrics, details) {
+  const {style,model,base,key} = provider
   const {instructions,scope,context,events,current} = batch
   const system = instructions + '\nTo request missing bodies first, return {"requests":[{"kind":"short","id":"item","version":1}]}. Use kind "short" or "long". Request all required details together. With details supplied return an operations object only.'
   const input = JSON.stringify({scope,context,events,current,details})
   metrics.modelBytes += Buffer.byteLength(system) + Buffer.byteLength(input)
   metrics.calls++
+  if (style === 'agy') {
+    const key = JSON.stringify([provider.scope,events[0].authorRole])
+    const task = details ? 'Details supplied. Return {"operations":[...]} now.' :
+      'Return {"operations":[...]} or {"requests":[...]} if existing records need details.'
+    return provider.session.turn(key,system + '\n' + task + '\n' + input,signal,metrics)
+  }
   if (style === 'claude') {
     metrics.requestBytes += Buffer.byteLength(input)
     return JSON.parse(await runCli(input,system,model,signal))

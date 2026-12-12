@@ -22,6 +22,7 @@ const meta = {'antigravity.google/conversation_id':consumerId,'antigravity.googl
 
 test('full UTF-8 MCP frames paginate without loss, surviving server restart and refusing an early acknowledgement', async t => {
   const {dir,env} = sandbox(t)
+  env.MEMORY_MODE = 'subagent'
   const db = openDatabase(join(dir,'memory.sqlite'))
   onExit(t,() => db.close())
   db.prepare("INSERT INTO session_roles(conversationId,role,scope) VALUES ('root','owner',?)").run(scope)

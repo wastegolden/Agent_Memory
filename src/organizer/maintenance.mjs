@@ -20,13 +20,16 @@ export function backlog(db, scope, now = Date.now()) {
       } catch { unreadable++ }
     }
   }
-  const queue = db.prepare(`SELECT count(*) AS queued, count(*) FILTER (WHERE retry_count>0) AS retrying,
+  const queue = db.prepare(`SELECT count(*) AS queued,count(*) FILTER (WHERE urgent=1) AS urgent,
+    count(*) FILTER (WHERE retry_count>0) AS retrying,
     count(*) FILTER (WHERE leaseUntil>?) AS leased,min(coalesce(observed_at,queued_at)) AS oldest
     FROM memory_queue WHERE scope=? AND done=0`).get(now,scope)
   const cursor = db.prepare(`SELECT coalesce(sum(captured-consumed),0) AS unreadBytes, min(stamp) AS stamp
     FROM transcript_cursor WHERE scope=? AND consumed<captured`).get(scope)
   const oldest = Math.min(...[...stops,Date.parse(queue.oldest),Number(cursor.stamp?.split('-')[0])].filter(Number.isFinite))
-  return {stops:stops.length,unreadableMarkers:unreadable,queued:queue.queued,retrying:queue.retrying,leased:queue.leased,
+  const agyActive = Boolean(db.prepare('SELECT 1 FROM organizer_daemons WHERE scope=? AND active_until>?').get(scope,now))
+  return {stops:stops.length,unreadableMarkers:unreadable,queued:queue.queued,urgent:queue.urgent,agyActive,
+    retrying:queue.retrying,leased:queue.leased,
     unreadBytes:cursor.unreadBytes, oldestAgeMs:Number.isFinite(oldest) ? Math.max(0,now-oldest) : null}
 }
 

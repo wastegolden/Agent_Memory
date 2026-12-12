@@ -38,6 +38,7 @@ test('plugin declares only reader tools eager; explicit hook events override pay
   for (const [key, event] of Object.entries({SessionStart:'start', PreInvocation:'pre', Stop:'stop'}))
     assert.deepEqual(hooks[key].map(x => x.command), ['node ./src/antigravity/hook.mjs --event ' + event])
   const { dir, env } = sandbox(t)
+  env.MEMORY_MODE = 'subagent'
   const base = { conversationId: randomUUID(), transcriptPath: join(dir, 'minimal.jsonl') }
   writeFileSync(base.transcriptPath, userLine(0, 'Minimal Stop captured'))
   assert.match(injected(await hook(env, {...base, executionNum: 0}, 'start')), /list_rev/)
@@ -57,6 +58,7 @@ test('plugin declares only reader tools eager; explicit hook events override pay
 
 test('a no-workspace provisional child safely adopts its parent scope without reading or collecting itself', async t => {
   const {dir,env} = sandbox(t)
+  env.MEMORY_MODE = 'subagent'
   const root = randomUUID(), child = randomUUID(), otherRoot = randomUUID()
   const trace = join(dir, 'organizer.jsonl')
   const parentTrace = join(dir, 'parent.jsonl')
@@ -187,7 +189,7 @@ test('PreInvocation summarizes long commits once, folds large or unsafe IDs, and
   }
   try {
     commit(proc)
-    assert.equal(injected(await pre()), 'Short-term memory (list_rev=0, organizer=subagent). Use short_term_list for details.')
+    assert.equal(injected(await pre()), 'Short-term memory (list_rev=0, organizer=daemon). Use short_term_list for details.')
     assert.deepEqual(await pre(), {})
     commit(fact('db_port'), {...proc,expectedVersion:1})
     commit({...fact('db_port'),expectedVersion:1})
@@ -217,6 +219,7 @@ test('the public MCP rejects organizer calls while the daemon owns the queue', a
   const server = stdioClient(t, [], settings)
   await server.initialize()
   const organizer = meta(randomUUID(), root, true)
+  assert.equal((await server.request('tools/list',{})).result.tools.some(tool=>tool.name.startsWith('organizer_')),false)
   assert.equal((await server.call('organizer_pull_batch', {}, organizer)).status, 'FORBIDDEN')
   assert.equal((await server.call('organizer_commit', {
     batchId: randomUUID(), proposalId: randomUUID(), operations: [],
@@ -241,7 +244,7 @@ test('PreInvocation recovers a locked SessionStart and injects the initial list 
 test('a final Stop under a write lock preserves its exact byte range and original authority after restart', async t => {
   const { dir, env } = sandbox(t)
   const scope = 'release'
-  const settings = { ...env, MEMORY_SCOPE: scope }
+  const settings = { ...env, MEMORY_SCOPE: scope, MEMORY_MODE: 'subagent' }
   const owner = randomUUID(), provisional = randomUUID()
   const payload = id => ({ conversationId: id, transcriptPath: join(dir, id + '.jsonl'), workspacePaths: [dir] })
   const clients = [owner, provisional].map(payload)

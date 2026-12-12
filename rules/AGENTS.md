@@ -4,4 +4,6 @@ For a task using memory, choose one stable opaque `runId`. Pass it to `search` a
 
 After running a procedure call `report_outcome` with that handle, the same run ID and `ok`, `failed` or `fallback`. Include the 1-based failed step when known and a short factual detail. Report `outwardDone` only when verified. Check external state before any retry or fallback. Preserve unknown outcomes as unknown.
 
-The initial memory pointer gives the organizer mode. In `daemon` mode leave the queue to the background consumer. In `subagent` mode use the bundled `memory-organizer` for pending evidence. On `FRESH_ORGANIZER_REQUIRED` start a fresh organizer without the prior evidence. A normal read at the start of a root conversation lets host MCP metadata establish its authority before Stop.
+The initial memory pointer gives the organizer mode. In `daemon` mode the plugin handles organization independently. Never start an organizer, wait for the queue, or claim a requested change is stored without a confirming read. An explicit user request to remember, correct or forget something has priority after capture. A normal `short_term_list` at the start of a root conversation lets host MCP metadata establish its authority before Stop.
+
+Only in legacy `subagent` mode use the bundled `memory-organizer`. On `FRESH_ORGANIZER_REQUIRED` start a fresh organizer without the prior evidence.
