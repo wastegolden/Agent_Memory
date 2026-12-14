@@ -1,8 +1,14 @@
 # Agent Memory
 
+这是面向固定环境的独立版，可在不安装 PA Core 的情况下使用。这里保留了分流时最新版本 `97fe3da` 的修复和可选接口。需要跟随 Personal Agent 联动开发时，请使用 [PA Core Memory](https://github.com/wastegolden/PA_C_Memory)。
+
+**PA 功能默认关闭。** 常规使用无需设置任何 `PA_*` 变量。若宿主继承了其他项目的环境设置，可在本插件的 Hook、MCP 和整理器进程中显式设为 `PA_INITIATIVE=0`。普通采集与整理仍按下文的 `MEMORY_*` 设置运行。
+
+两条线的插件 ID 都是 `agent-memory`，默认数据路径也相同。同一宿主配置只加载一个版本。分别运行时请为两个环境设置不同的绝对路径 `MEMORY_DATA_DIR`，避免共用写入中的数据库。
+
 Antigravity CLI / App 的本地记忆插件。短期事项按 ID 读取，事实与程序按范围检索。Node.js 24+ 即可运行。
 
-开发版的[元记忆、前瞻核查和空闲整理](INITIATIVE.md)由 `PA_INITIATIVE=1` 显式启用。可再设置 `PA_BELIEFS=1`，跨会话复核同版程序的候选判断。两项默认关闭。
+需要时可显式设置 `PA_INITIATIVE=1` 启用[元记忆、前瞻核查和空闲整理](INITIATIVE.md)。可再设置 `PA_BELIEFS=1`，跨会话复核同版程序的候选判断。
 
 ## 安装与升级
 
