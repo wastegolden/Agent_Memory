@@ -1,3 +1,4 @@
+import { hostActive, isMemoryAgent } from './identity.mjs'
 import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -13,7 +14,6 @@ const inject = text => ({ injectSteps: [{ systemMessage: { systemMessage: text }
 function handleHook(db, config, input, event) {
   const id = input.conversationId
   if (typeof id !== 'string' || !id) return {}
-  if (input.agentName === 'memory-organizer' || input.subagentDescriptor?.typeName === 'memory-organizer') return {}
   let current = session(db, id)
   // Standard hooks do not guarantee a root ID. A trusted launcher may pin one
   // for the process. Never infer ownership from the absence of a parent.
@@ -139,6 +139,7 @@ async function run() {
   let raw = ''
   for await (const chunk of process.stdin.setEncoding('utf8')) raw += chunk
   const input = JSON.parse(raw)
+  if (isMemoryAgent(input.agentName) || isMemoryAgent(input.subagentDescriptor?.typeName)) return {}
   const args = process.argv.slice(2)
   const inferred = 'terminationReason' in input || 'executionNum' in input || 'fullyIdle' in input ? 'stop'
     : 'invocationNum' in input ? 'pre' : 'start'
@@ -189,7 +190,7 @@ async function run() {
 }
 
 // A plugin fault must not cancel a host model turn. Keep transcript data and local paths out of diagnostics.
-const result = process.env.MEMORY_ORGANIZER_CHILD === '1' ? {} : await run().catch(() => {
+const result = !hostActive() ? {} : await run().catch(() => {
   process.stderr.write('agent-memory: hook unavailable\n')
   return {}
 })

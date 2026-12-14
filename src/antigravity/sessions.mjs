@@ -1,3 +1,4 @@
+import { organizerName } from './identity.mjs'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -40,7 +41,7 @@ export function organizerSession(db, meta) {
   const parent = parentId || rootId
   if (typeof id !== 'string' || !id || typeof parent !== 'string' || !parent || id === parent ||
       (rootId && rootId !== parent) ||
-      agentNameOf(meta) !== 'memory-organizer') return null
+      agentNameOf(meta) !== organizerName) return null
   db.exec('BEGIN IMMEDIATE')
   try {
     const bound = session(db, parent)

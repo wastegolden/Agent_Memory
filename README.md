@@ -4,7 +4,9 @@
 
 **PA 功能默认关闭。** 常规使用无需设置任何 `PA_*` 变量。若宿主继承了其他项目的环境设置，可在本插件的 Hook、MCP 和整理器进程中显式设为 `PA_INITIATIVE=0`。普通采集与整理仍按下文的 `MEMORY_*` 设置运行。
 
-两条线的插件 ID 都是 `agent-memory`，默认数据路径也相同。同一宿主配置只加载一个版本。分别运行时请为两个环境设置不同的绝对路径 `MEMORY_DATA_DIR`，避免共用写入中的数据库。
+本版保留插件 ID `agent-memory`、MCP 服务 `agent-memory_memory` 和数据目录 `MEMORY_DATA_DIR`（默认 `~/.agent-memory`）。PA 版 0.4.0 起使用独立的 `pa-c-memory`、`pa-c-memory_memory` 和 `PA_MEMORY_DATA_DIR`（默认 `~/.pa-c-memory`）。两版应使用不同的数据目录。
+
+本版 0.3.1 起支持同一宿主安装两个版本。普通环境默认只启用本版。若设置了 `PA_MEMORY_PLUGIN_ROOT` 或 `PA_MEMORY_DATA_DIR`，默认启用 PA 版。可在启动宿主前用 `MEMORY_ACTIVE_PLUGIN=agent-memory` 显式选择本版，或用 `MEMORY_ACTIVE_PLUGIN=pa-c-memory` 选择 PA 版。无效 ID 会让两版都停止宿主采集和工具调用。切换版本请重启宿主并新开会话。独立运行的 daemon 和维护命令仍使用各自的插件与数据目录。
 
 Antigravity CLI / App 的本地记忆插件。短期事项按 ID 读取，事实与程序按范围检索。Node.js 24+ 即可运行。
 

@@ -1,13 +1,23 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { CLOUD, LOCAL, RSI, CORTEX, TRAINING } from '../storage/policy.mjs'
+
+// A bridge can receive an explicit --db even when the host uses default paths.
+export function assertSeparateDirectory(directory, env = process.env) {
+  const other = env.PA_MEMORY_DATA_DIR || join(homedir(), '.pa-c-memory')
+  if (relative(directory, other) === '' || (existsSync(directory) && existsSync(other) &&
+      relative(realpathSync.native(directory), realpathSync.native(other)) === ''))
+    throw new Error('PA and standalone memory require distinct data directories')
+}
 
 export function settings(env = process.env) {
   // PLUGIN_DATA is injected into MCP servers, but hooks and standalone daemons
   // also need the same default without having to discover a running host.
   const directory = env.MEMORY_DATA_DIR || join(homedir(), '.agent-memory')
   if (!isAbsolute(directory)) throw new Error('MEMORY_DATA_DIR must be absolute')
+  assertSeparateDirectory(directory,env)
   const mode = env.MEMORY_MODE || 'daemon'
   if (!['subagent', 'daemon'].includes(mode)) throw new Error('Invalid MEMORY_MODE')
   const capacity = Number(env.MEMORY_CAPACITY || 18)
