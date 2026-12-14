@@ -23,6 +23,12 @@ test('search, open, adoption and results are distinct, pinned to the executed re
   revise(0)
   const client = stdioClient(t,[],env)
   await client.initialize()
+  const {result} = await client.request('tools/list',{})
+  const tool = result.tools.find(t => t.name === 'report_outcome')
+  assert.deepEqual(tool.inputSchema.required,['handle','status'])
+  assert.deepEqual(tool.inputSchema.properties.status.enum,['ok','failed','fallback'])
+  assert.ok(tool.description.includes('report_outcome({handle,runId,status:"ok"})'))
+  assert.ok(tool.description.includes('report_outcome({handle,runId,status:"failed",failedStep:1})'))
   const call = (tool,args) => client.call(tool,args,{'antigravity.google/conversation_id':'root'})
   const runId = 'task-1'
   const {handle} = (await call('search',{text:'release',runId})).results[0]
@@ -35,6 +41,11 @@ test('search, open, adoption and results are distinct, pinned to the executed re
   assert.deepEqual(stages(),[['opened',1],['recalled',1]])
   assert.equal((await call('report_use',{handle,runId})).status,'OK')
   assert.equal((await call('report_use',{handle,runId})).status,'OK')
+  for (const args of [{outcome:'failed',failedStep:1},{outcome:'ok'},{status:'ok',outcome:'ok'}]) {
+    assert.equal((await call('report_outcome',{handle,runId,...args})).status,'INVALID_INPUT')
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM procedure_outcomes').get().n,0)
+  assert.deepEqual(stages(),[['opened',1],['recalled',1],['used',1]])
   revise(1)
   assert.equal((await call('read',{handle})).status,'INVALID_HANDLE')
   const report = {handle,runId,status:'failed',failedStep:2,detail:'external failure'}

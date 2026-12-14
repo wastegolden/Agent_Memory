@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { isPublicTitle } from '../retrieval/terms.mjs'
+import { factKey } from './database.mjs'
 
 export class CommitError extends Error {
   constructor(code, path) {
@@ -61,25 +62,40 @@ function longRecord(raw) {
     validFrom, validUntil, tags: raw.tags ?? []}
 }
 
-function operation(raw) {
+function operation(raw, initiative) {
   const common = ['type','id','expectedVersion','sourceIds']
   check(object(raw) && nonempty(raw.id) && versionOk(raw.expectedVersion))
   check(raw.sourceIds === undefined || (Array.isArray(raw.sourceIds) && raw.sourceIds.length > 0 &&
     raw.sourceIds.every(id => Number.isSafeInteger(id) && id > 0)))
   const {type,id,expectedVersion,sourceIds} = raw
   const base = {type,id,expectedVersion,sourceIds}
+  if (initiative && raw.purpose !== undefined && ['short.put','long.put','short.promote'].includes(type)) {
+    check(nonempty(raw.purpose) && raw.purpose.length <= 120)
+    common.push('purpose')
+    base.purpose = raw.purpose.trim()
+  }
   switch (type) {
     case 'short.put':
       check(keys(raw, [...common, 'title','body','status','expiresAt']) && isPublicTitle(raw.title) &&
         nonempty(raw.body) && ['open','done','expired'].includes(raw.status))
       return {...base, title: raw.title.trim(), body: raw.body, status: raw.status, expiresAt: dateOrNull(raw.expiresAt)}
-    case 'long.put':
-      check(keys(raw, [...common, ...longFields]))
-      return {...base, ...longRecord(raw)}
+    case 'long.put': {
+      check(keys(raw, [...common, ...longFields, 'verifyKey']))
+      const record = {...base, ...longRecord(raw)}
+      if (raw.verifyKey !== undefined) {
+        check(initiative && record.kind === 'fact' && nonempty(raw.verifyKey) && raw.verifyKey.length <= 100 &&
+          factKey(raw.verifyKey) !== factKey(record.data.key))
+        record.verifyKey = raw.verifyKey.trim()
+      }
+      return record
+    }
     case 'short.promote':
       check(expectedVersion > 0 && keys(raw, [...common, 'record']) &&
         keys(raw.record, ['id','expectedVersion',...longFields]))
       return {...base, record: longRecord(raw.record)}
+    case 'verify.cancel':
+      check(initiative && keys(raw,common) && expectedVersion > 0)
+      return base
     case 'short.archive':
     case 'long.remove':
       check(keys(raw, common) && expectedVersion > 0)
@@ -89,11 +105,11 @@ function operation(raw) {
   }
 }
 
-export function parseProposal(raw) {
+export function parseProposal(raw, initiative = false) {
   check(keys(raw, ['scope','batchId','proposalId','operations']) &&
     [raw.scope,raw.batchId,raw.proposalId].every(nonempty) && Array.isArray(raw.operations))
   const operations = raw.operations.map((rawOp, index) => {
-    try { return operation(rawOp) }
+    try { return operation(rawOp, initiative) }
     catch (error) {
       if (error instanceof CommitError) error.opIndex = index
       throw error

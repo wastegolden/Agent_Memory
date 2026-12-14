@@ -97,28 +97,29 @@ test('organizer ranks distinct evidence terms before limiting long suggestions t
 test('failedRevisions returns the latest failure of the two most recently failing older live snapshots', t => {
   const {db, request, emit, apply} = fixture(t,'owner')
   const id = 'deploy'
-  for (let version = 1; version <= 6; version++) {
+  for (let version = 1; version <= 7; version++) {
     const data = {conditions:[], parameters:[], steps:['step v' + version]}
-    if (version >= 3) data.outwardSteps = [1]
-    apply([version === 5 ? {type:'long.remove', id, expectedVersion:4} :
+    if (version >= 5) data.outwardSteps = [1]
+    apply([version === 2 ? {type:'long.remove', id, expectedVersion:1} :
       procedure(id, {expectedVersion:version-1, data})])
   }
   for (const [version, status, detail, outwardDone] of [
-    [4,'failed','older failure',false], [3,'failed','first try',true], [1,'failed','legacy',null],
-    [3,'fallback','external step',true], [3,'ok','later success',false], [5,'failed','deleted',false],
-    [6,'failed','current',null],
+    [6,'failed','older failure',false], [5,'failed','first try',true], [3,'failed','legacy',null],
+    [5,'fallback','external step',true], [5,'ok','later success',false], [2,'failed','deleted',false],
+    [1,'failed','before removal',false], [7,'failed','current',null],
   ]) {
     recordProcedureOutcome(db, {scope:request.scope, procedureId:id, procedureVersion:version, status, detail,
-      failedStep:version === 3 ? 1 : null, outwardDone, authorRole:'owner', sessionId:'session'})
+      failedStep:version === 5 ? 1 : null, outwardDone, authorRole:'owner', sessionId:'session'})
   }
   emit(id)
   const [recalled] = pullForOrganizer(db, request).current.long
   assert.deepEqual(recalled.failedRevisions, [
-    {version:3, steps:['step v3'], outwardSteps:[1],
+    {version:5, steps:['step v5'], outwardSteps:[1],
       lastFailure:{status:'fallback', failedStep:1, outwardDone:true}},
-    {version:1, steps:['step v1'], outwardSteps:[],
+    {version:3, steps:['step v3'], outwardSteps:[],
       lastFailure:{status:'failed', failedStep:null, outwardDone:null}},
   ])
+  assert.deepEqual(recalled.recentOutcomes.map(o=>o.procedureVersion),[7,5,5])
 })
 
 test('settings trim scope and context and treat blank overrides as absent', () => {

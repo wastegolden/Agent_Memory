@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { appendFileSync, writeFileSync } from 'node:fs'
 import { openDatabase, readLong, historyLong } from '../src/storage/database.mjs'
 import { CommitService } from '../src/storage/commit.mjs'
 import { captureStop, enqueue, pullBatch, repairEvents, finishBatch } from '../src/organizer/queue.mjs'
@@ -14,6 +14,108 @@ const source = {scope, authorRole:'owner', sourceSessionId:'chat'}
 const line = (content, created_at, type = 'USER_INPUT') => JSON.stringify({
   content, created_at, type, source: type === 'USER_INPUT' ? 'USER_EXPLICIT' : 'MODEL', status:'DONE',
 }) + '\n'
+
+test('PA_WAKE control frames advance the cursor without hiding the next owner input', t => {
+  const {dir} = sandbox(t)
+  const db = openDatabase(join(dir,'memory.sqlite'))
+  onExit(t,() => db.close())
+  const transcriptPath = join(dir,'broker.jsonl')
+  const uuid = '3c8b25c9-4acf-4d52-a6c0-9a7491580ceb'
+  const hex = '0123456789abcdef0123456789abcdef'
+  const frame = `PA_WAKE ${uuid} — call pa_read`
+  const controls = line(frame) + line(`PA_WAKE ${hex} — call pa_read`) +
+    line(`<USER_REQUEST>\nPA_WAKE ${hex} ${uuid} — call pa_read\n</USER_REQUEST>\n<ADDITIONAL_METADATA/>`)
+  writeFileSync(transcriptPath,controls)
+  captureStop(db,{...source,transcriptPath})
+  assert.equal(pullBatch(db,{scope,consumerId}),null)
+  assert.equal(db.prepare('SELECT consumed FROM transcript_cursor').get().consumed,Buffer.byteLength(controls))
+
+  const keep = [
+    '继续上一个任务', 'PA_WAKE 是什么？', `解释一下 ${frame}`, `${frame}\n这是什么意思？`,
+    `PA_WAKE ${hex} invalid — call pa_read`, `PA_WAKE ${hex.slice(1)} — call pa_read`,
+    `PA_WAKE ${uuid} - call pa_read`, frame.replace('4d52','1d52'), frame.toLowerCase(),
+  ]
+  appendFileSync(transcriptPath,line(frame) + keep.map(text=>line(`<USER_REQUEST>${text}</USER_REQUEST>`)).join('') +
+    line(frame,undefined,'PLANNER_RESPONSE'))
+  captureStop(db,{...source,transcriptPath})
+  const batch = pullBatch(db,{scope,consumerId})
+  assert.deepEqual(batch.events.map(e=>e.text),keep)
+  assert.equal(batch.events[0].sourceId.split(':')[1],String(Buffer.byteLength(controls + line(frame))))
+  assert.deepEqual(db.prepare('SELECT text,authorRole FROM memory_queue ORDER BY id').all()
+    .map(r=>[r.text,r.authorRole]),[...keep.map(text=>[text,'owner']),[frame,'worker']])
+})
+
+test('only a marked silent wake suppresses model output, preserving pending history, adjacent wake replies and user inputs',async t => {
+  const {dir,env} = sandbox(t)
+  const transcriptPath = join(dir,'silent.jsonl')
+  const db = openDatabase(join(dir,'memory.sqlite'))
+  onExit(t,()=>db.close())
+  const stop = async (enabled,silent) => {
+    const result = await runScript('src/antigravity/hook.mjs',['--event','stop'],
+      {...env,MEMORY_SCOPE:scope,MEMORY_AUTOSTART:'0',PA_INITIATIVE:enabled,PA_INITIATIVE_SILENT:silent},
+      JSON.stringify({conversationId:'chat',rootConversationId:'chat',transcriptPath}))
+    assert.equal(result.code,0,result.stderr)
+  }
+  const reply = text => line(text,undefined,'PLANNER_RESPONSE')
+  const wake = line('<USER_REQUEST>PA_WAKE 0123456789abcdef0123456789abcdef — call pa_read</USER_REQUEST>')
+  const before = line('待整理原话') + reply('正常输出') + wake + reply('普通唤醒的回复')
+  writeFileSync(transcriptPath,before)
+  await stop('1','0')
+  const check = wake + reply('.') + reply('（静默核查完成）') + reply('任意其他正文')
+  appendFileSync(transcriptPath,check)
+  await stop('1','1')
+  appendFileSync(transcriptPath,wake + reply('.') + line('继续用户任务') + reply('用户任务回答'))
+  await stop('1','0')
+  appendFileSync(transcriptPath,wake + reply('（静默核查完成）'))
+  await stop('0','1')
+  pullBatch(db,{scope,consumerId})
+  const rows = db.prepare('SELECT text,origin_kind,sourceId FROM memory_queue ORDER BY id').all()
+  assert.deepEqual(rows.map(r => r.text),['待整理原话','正常输出','普通唤醒的回复','.','继续用户任务','用户任务回答','（静默核查完成）'])
+  assert.equal(rows[3].sourceId.split(':')[1],String(Buffer.byteLength(before + check + wake)))
+  assert.deepEqual(rows.filter(r=>r.origin_kind==='user_input').map(r=>r.text),['待整理原话','继续用户任务'])
+  assert.equal(db.prepare('SELECT count(*) AS n FROM transcript_silent').get().n,0)
+  assert.equal(backlog(db,scope).unreadBytes,0)
+})
+
+test('silent Stop locates the last wake of the first range and stops excluding at an explicit input across scan budgets',t => {
+  const {dir} = sandbox(t)
+  const db = openDatabase(join(dir,'memory.sqlite'))
+  onExit(t,()=>db.close())
+  const transcriptPath = join(dir,'first-stop.jsonl')
+  const reply = text => line(text,undefined,'PLANNER_RESPONSE')
+  const wake = line('PA_WAKE 3c8b25c9-4acf-4d52-a6c0-9a7491580ceb — call pa_read')
+  const log = line('尚未处理') + reply('普通句号') + wake + reply('普通唤醒') + wake +
+    JSON.stringify({type:'GENERIC',content:'工具结果'.repeat(18000)}) + '\n' +
+    reply('不回流') + line('用户插话') + reply('保留回复')
+  writeFileSync(transcriptPath,log)
+  captureStop(db,{...source,transcriptPath,silent:true})
+  for (let pass=0;pass<16;pass++) {
+    const batch = pullBatch(db,{scope,consumerId,limit:1,scanBytes:1})
+    if (batch) finishBatch(db,batch.batchId)
+    if (!backlog(db,scope).unreadBytes) break
+  }
+  assert.deepEqual(db.prepare('SELECT text FROM memory_queue ORDER BY id').all().map(row => row.text),
+    ['尚未处理','普通句号','普通唤醒','用户插话','保留回复'])
+  assert.equal(db.prepare('SELECT consumed FROM transcript_cursor').get().consumed,Buffer.byteLength(log))
+})
+
+test('a silent review alone advances the whole cursor with no new queue or sleep blocker',t => {
+  const {dir} = sandbox(t)
+  const db = openDatabase(join(dir,'memory.sqlite'))
+  onExit(t,()=>db.close())
+  const transcriptPath = join(dir,'empty-check.jsonl')
+  const log = line('PA_WAKE 0123456789abcdef0123456789abcdef — call pa_read') +
+    line('.',undefined,'PLANNER_RESPONSE') + line('（静默核查完成）',undefined,'PLANNER_RESPONSE')
+  writeFileSync(transcriptPath,log)
+  captureStop(db,{...source,transcriptPath,silent:true})
+  const metrics = {}
+  assert.equal(pullBatch(db,{scope,consumerId,metrics}),null)
+  assert.equal(metrics.enqueued,0)
+  assert.equal(metrics.advancedBytes,Buffer.byteLength(log))
+  assert.equal(backlog(db,scope).queued,0)
+  assert.equal(backlog(db,scope).unreadBytes,0)
+  assert.equal(pullBatch(db,{scope,consumerId}),null)
+})
 
 test('quoted text stays ordered and separate from user authority and unrelated host metadata', t => {
   const {dir} = sandbox(t)

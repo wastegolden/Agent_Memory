@@ -134,7 +134,10 @@ test('short-term promotion pointers authorize only their caller; registered task
   assert.equal((await getShort('short-global')).promotedTo.title, '情境事实')
   db.prepare("UPDATE long_records SET context='hidden' WHERE scope=? AND id='staging'").run(scope)
   assert.equal((await call('read',{handle:current.promotedTo.handle})).status, 'INVALID_HANDLE')
-  for (const id of ['open','done','expired','short-past','short-future','short-removed','short-missing','short-unset','short-staging','short-deploy']) {
+  for (const id of ['short-past','short-future','short-removed','short-missing','short-unset','short-staging']) {
+    assert.deepEqual(await getShort(id),{status:'NOT_FOUND'})
+  }
+  for (const id of ['open','done','expired','short-deploy']) {
     const {title,status,updatedAt,body,sources} = readShort(db,scope,id)
     const expected = {id,title,status,updatedAt,body,sources:sources.map(s => ({kind:'event',id:s.id}))}
     const item = id === 'short-deploy' ? taskItem : await getShort(id)

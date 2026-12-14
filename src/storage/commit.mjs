@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto'
-import { requireLease, finishBatch } from '../organizer/queue.mjs'
+import { requireLease, finishBatch, yieldBatch } from '../organizer/queue.mjs'
 import { SQLiteMemoryIndexer } from '../retrieval/index.mjs'
 import { factKey, readShort, readLong } from './database.mjs'
 import { parseProposal, CommitError } from './proposal.mjs'
+import { activateFacts, installInitiative, prioritize, trackFact } from './initiative.mjs'
+import { trackTaskSources } from './cross-task.mjs'
+import { checkWork, qualifyField } from './work.mjs'
 import { allowed, CLOUD, inheritedPurposes, LOCAL, publicId, restrictPurposes } from './policy.mjs'
 
 function refuse(code, path) { throw new CommitError(code, path) }
@@ -28,7 +31,7 @@ const stamp = (now, previous) => new Date(Math.max(now, previous ? Date.parse(pr
 
 export class CommitService {
   constructor(db, {indexer = new SQLiteMemoryIndexer(db), capacity = 18, now = Date.now,
-    destination = LOCAL, isolated = false} = {}) {
+    destination = LOCAL, isolated = false, initiative = false, crossTask = false, workSleep = false, context = ''} = {}) {
     if (!Number.isInteger(capacity) || capacity < 15 || capacity > 20) {
       throw new RangeError('capacity must be an integer from 15 to 20')
     }
@@ -38,13 +41,17 @@ export class CommitService {
     this.now = now
     this.destination = destination
     this.isolated = isolated || destination === CLOUD
+    this.initiative = initiative
+    this.crossTask = initiative && crossTask
+    this.workSleep = initiative && workSleep
+    this.context = context
   }
 
   commit(raw, consumerId, {opened} = {}) {
     let began = false
     let opIndex
     try {
-      const {scope, batchId, proposalId, operations} = parseProposal(raw)
+      const {scope, batchId, proposalId, operations} = parseProposal(raw,this.initiative)
       if (typeof consumerId !== 'string' || !consumerId.trim()) refuse('FORBIDDEN')
       const json = JSON.stringify({batchId,operations}, (_, value) => {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -64,8 +71,24 @@ export class CommitService {
       }
       // Normalize exactly as v5 did before checking the receipt. New requirements apply only to new writes.
       if (operations.length > 64) refuse('TOO_MANY_OPERATIONS','operations')
+      if(this.workSleep)for(const op of operations)qualifyField(op.record??op)
       const events = requireLease(this.db, {scope, consumerId, batchId})
       if (events.some(e => !allowed(e.purposes, this.destination))) refuse('FORBIDDEN')
+      if (yieldBatch(this.db,scope,batchId)) {
+        this.db.exec('COMMIT')
+        return {status:'LEASE_LOST',code:'LEASE_LOST'}
+      }
+      this.db.exec('SAVEPOINT publication')
+      const request = this.db.prepare('SELECT id,urgent FROM memory_queue WHERE scope=? AND batchId=? AND urgent BETWEEN ? AND 2')
+        .get(scope,batchId,this.workSleep ? 1 : 2)
+      if (request?.urgent===2 && !operations.length) refuse('UNRESOLVED_REQUEST')
+      // A later owner instruction survives release, re-lease, missing transcript
+      // timestamps and even removal. Key facts by natural identity as well as ID.
+      if (request) this.db.exec(`CREATE TABLE IF NOT EXISTS memory_cutoffs (
+        scope TEXT NOT NULL, target TEXT NOT NULL, source_id INTEGER NOT NULL,
+        PRIMARY KEY(scope,target))`)
+      const cutoffs = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_cutoffs'").get() &&
+        this.db.prepare('SELECT source_id FROM memory_cutoffs WHERE scope=? AND target=?')
       const binding = this.db.prepare('SELECT * FROM organizer_sessions WHERE consumer_id=? AND batch_id=?')
         .get(consumerId,batchId)
       if (binding?.page) refuse('PAGE_REQUIRED')
@@ -77,6 +100,8 @@ export class CommitService {
         [id, {id,sourceId,sourceSessionId,authorRole,observedAt,originKind,purposes}]))
       const now = this.now()
       const changes = []
+      const observations = this.initiative ? new Map() : undefined
+      if (this.initiative && operations.length) installInitiative(this.db)
       // Inspect the pre-transaction state before a remove or promotion can hide an active fact.
       for (const [index, operation] of operations.entries()) {
         opIndex = index
@@ -99,9 +124,41 @@ export class CommitService {
         if (this.destination === CLOUD && /(?:\[redacted\]|<redacted>|\[masked\]|【已脱敏】)/i.test(JSON.stringify(op)))
           refuse('REDACTED_VALUE')
         const sources = [...new Set(op.sourceIds)].map(id => evidence.get(id) ?? refuse('INVALID_PROPOSAL','sourceIds'))
+        const targets = []
+        if (cutoffs) {
+          if (op.type.startsWith('short.')) targets.push('short:'+op.id)
+          if (!op.type.startsWith('short.') || op.record) {
+            const target = op.record ?? op
+            targets.push('long:'+target.id)
+            const before = request && readLong(this.db,scope,target.id)
+            for (const fact of [target,before]) {
+              if (fact?.kind!=='fact' || fact.deleted) continue
+              const key = JSON.stringify([fact.context ?? '',factKey(fact.data.subject),factKey(fact.data.key)])
+              targets.push('fact:'+createHash('sha256').update(key).digest('hex'))
+            }
+          }
+          for (const key of targets) {
+            const barrier = cutoffs.get(scope,key)
+            if (barrier && sources.some(s=>s.id<barrier.source_id)) refuse('STALE_EVIDENCE','superseded')
+          }
+        }
+        if ((op.verifyKey || op.type === 'verify.cancel') &&
+            (role !== 'owner' || sources.some(s => s.originKind !== 'user_input'))) refuse('FORBIDDEN')
         const observedAt = sources.map(s => s.observedAt).filter(Boolean).sort().at(-1) ?? null
-        const write = {role, observedAt, destination:this.destination, isolated:this.isolated, opened}
-        if (op.type === 'long.put' || op.type === 'long.remove') {
+        const write = {role, observedAt, destination:this.destination, isolated:this.isolated, opened, observations,
+          workEvents:this.workSleep && events.filter(e=>op.sourceIds.includes(e.id))}
+        const firstChange = changes.length
+        if (op.type === 'verify.cancel') {
+          const current = readLong(this.db,scope,op.id)
+          checkVersion(current,op.expectedVersion,write)
+          const question = this.db.prepare(`SELECT purposes FROM memory_questions
+            WHERE scope=? AND anchor_id=? AND anchor_version=?`).get(scope,op.id,op.expectedVersion)
+          if (!question || current.deleted || !allowed(question.purposes,this.destination)) refuse('FORBIDDEN')
+          if (opened && !opened.includes('long:' + op.id + ':' + op.expectedVersion)) refuse('DETAIL_REQUIRED','id')
+          this.db.prepare('UPDATE memory_questions SET closed=1,cue_id=NULL WHERE scope=? AND anchor_id=?')
+            .run(scope,op.id)
+          changes.push({kind:'review',id:op.id,version:op.expectedVersion,status:'cancelled',sourceIds:op.sourceIds})
+        } else if (op.type === 'long.put' || op.type === 'long.remove') {
           changes.push(this.#long(scope,op,write,sources,now))
         } else if (op.type === 'short.put') {
           changes.push(...this.#short(scope,op,write,sources,now))
@@ -117,7 +174,23 @@ export class CommitService {
           }
           changes.push(this.#retire(short,op.record?.id ?? null,now))
         }
+        if (request) {
+          const remember = this.db.prepare(`INSERT INTO memory_cutoffs VALUES(?,?,?)
+            ON CONFLICT(scope,target) DO UPDATE SET source_id=max(source_id,excluded.source_id)`)
+          for (const key of targets) remember.run(scope,key,request.id)
+        }
+        if (op.purpose && role === 'owner') {
+          const source = events.find(e => op.sourceIds.includes(e.id) && e.originKind === 'user_input' &&
+            e.text.includes(op.purpose))
+          if (source) {
+            const {kind,id,version} = changes[firstChange]
+            this.db.prepare('INSERT INTO memory_retention VALUES(?,?,?,?,?,?,?)')
+              .run(scope,kind,id,version,op.purpose,source.id,source.purposes)
+          }
+        }
       }
+      if (observations?.size) activateFacts(this.db,observations)
+      if (this.crossTask && role==='owner') trackTaskSources(this.db,this.context,events,operations)
       if (changes.some(change => change.kind === 'short')) {
         this.db.prepare(`INSERT INTO list_revisions (scope,rev) VALUES (?,1)
           ON CONFLICT(scope) DO UPDATE SET rev=rev+1`).run(scope)
@@ -138,6 +211,12 @@ export class CommitService {
       const result = {status:'COMMITTED', changes}
       this.db.prepare('INSERT INTO receipts VALUES (?,?,?,?,?)')
         .run(scope,proposalId,consumerId,fingerprint,JSON.stringify(result))
+      // Hook files can arrive while SQLite holds the write lock. Undo the entire
+      // proposal first, then commit only the lease release under that same lock.
+      if (yieldBatch(this.db,scope,batchId,()=>this.db.exec('ROLLBACK TO publication'))) {
+        this.db.exec('COMMIT')
+        return {status:'LEASE_LOST',code:'LEASE_LOST'}
+      }
       finishBatch(this.db,batchId)
       this.db.exec('COMMIT')
       return result
@@ -224,8 +303,13 @@ export class CommitService {
     const current = readLong(this.db,scope,op.id)
     checkVersion(current,op.expectedVersion,write)
     const deleted = op.type === 'long.remove'
+    if (!deleted && write.workEvents) checkWork(op,write.workEvents,current)
     if (deleted && (!current || current.deleted)) refuse('VERSION_CONFLICT')
-    const content = deleted ? current : op
+    // Retain the version and the removal receipt. The previous revision already holds the audit copy.
+    const content = deleted ? {
+      kind:current.kind,title:'',context:'',tags:[],validFrom:null,validUntil:null,
+      data:current.kind === 'fact' ? {subject:'',key:'',value:null} : {conditions:[],parameters:[],steps:[]}
+    } : op
     if (current && current.kind !== content.kind) refuse('VERSION_CONFLICT')
     if (current && opened && !opened.includes('long:' + current.id + ':' + current.version))
       refuse('DETAIL_REQUIRED','id')
@@ -234,8 +318,8 @@ export class CommitService {
           current.data.outwardSteps?.some(i => current.data.steps[i-1] !== content.data.steps[i-1]))
         refuse('FORBIDDEN')
     }
-    const subject = content.kind === 'fact' ? factKey(content.data.subject) : null
-    const key = content.kind === 'fact' ? factKey(content.data.key) : null
+    const subject = !deleted && content.kind === 'fact' ? factKey(content.data.subject) : null
+    const key = !deleted && content.kind === 'fact' ? factKey(content.data.key) : null
     if (!deleted && content.kind === 'fact') {
       const occupied = this.db.prepare(`SELECT author_role,purposes FROM long_records WHERE scope=? AND context=?
         AND kind='fact' AND deleted=0 AND fact_subject=? AND fact_key=?
@@ -246,7 +330,7 @@ export class CommitService {
     const version = (current?.version ?? 0) + 1
     const record = {id:op.id,scope,kind:content.kind,title:content.title,data:content.data,
       context:content.context,validFrom:content.validFrom,validUntil:content.validUntil,tags:content.tags,
-      sources:mergeSources(current?.sources ?? [],[...(short?.sources ?? []),...sources]),
+      sources:mergeSources(deleted || current?.deleted ? [] : current?.sources ?? [],[...(short?.sources ?? []),...sources]),
       directSources:sources,observedAt,purposes:restrictPurposes(inheritedPurposes(sources,current,short),
         JSON.stringify([content.title,content.data,content.context,content.tags])),version,deleted,authorRole:role,
       updatedAt:stamp(now,current?.updatedAt)}
@@ -264,6 +348,15 @@ export class CommitService {
         record.validFrom,record.validUntil,JSON.stringify(record.tags),JSON.stringify(record.sources),
         version,Number(deleted),role,record.updatedAt,subject,key,observedAt,record.purposes,JSON.stringify(sources))
     this.db.prepare('INSERT INTO long_history VALUES (?,?,?,?)').run(scope,record.id,version,JSON.stringify(record))
+    // A short item points to the record it was promoted into, never to a future reuse of its ID.
+    if (deleted || current?.deleted) this.db.prepare(`UPDATE short_items SET status='archived',version=version+1,updated_at=?
+      WHERE scope=? AND promoted_to=? AND status='promoted'`).run(record.updatedAt,scope,record.id)
+    if (this.initiative) {
+      if (record.kind === 'fact') trackFact(this.db,record,current,op.verifyKey,write.observations)
+      else this.db.prepare('DELETE FROM memory_questions WHERE scope=? AND anchor_id=?').run(scope,record.id)
+      if (deleted) this.db.prepare('DELETE FROM memory_replay WHERE scope=? AND id=?').run(scope,record.id)
+      else prioritize(this.db,record,1)
+    }
     const indexed = deleted ? this.indexer.remove(record.id,scope) : this.indexer.upsert(record)
     if (indexed && typeof indexed.then === 'function') {
       // The transaction is synchronous. Roll back before acknowledging this batch.

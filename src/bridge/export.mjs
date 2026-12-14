@@ -1,7 +1,8 @@
 import { parseArgs } from 'node:util'
 import { scopeForSession, settings } from '../organizer/settings.mjs'
-import { openDatabase } from '../storage/database.mjs'
+import { lastRemoval, openDatabase } from '../storage/database.mjs'
 import { allowed, LOCAL, RSI } from '../storage/policy.mjs'
+import { memoryPending } from '../organizer/queue.mjs'
 
 // The v1 bridge is a projection, including nested history. Never spread a stored JSON object.
 function procedure(row, destination) {
@@ -34,17 +35,21 @@ try {
   const scope = values.scope?.trim() ?? scopeForSession(config, [values.workspace], '')
   db = openDatabase(values.db ?? config.databaseFile, {readOnly: true})
   db.exec('BEGIN')
-  // Both partial indexes contain procedure keys only, including tombstones.
+  if (destination!==LOCAL && memoryPending(db,scope)) throw Error('MEMORY_PENDING')
+  // The local snapshot includes the full audit trail. RSI receives active procedures only.
   const procedures = db.prepare(`SELECT scope,id,kind,title,data,context,valid_from AS validFrom,
     valid_until AS validUntil,tags,sources,version,deleted,author_role AS authorRole,updated_at AS updatedAt
-    FROM long_records INDEXED BY procedures_by_scope WHERE scope=? AND kind='procedure' AND (purposes & ?)<>0 ORDER BY id`)
+    FROM long_records INDEXED BY procedures_by_scope WHERE scope=? AND kind='procedure' AND (purposes & ?)<>0
+    ${destination === LOCAL ? '' : 'AND deleted=0'} ORDER BY id`)
     .all(scope,destination).map(row => procedure({...row,data:JSON.parse(row.data),tags:JSON.parse(row.tags),
       sources:JSON.parse(row.sources)},destination))
-  const ids = new Set(procedures.map(row => row.id))
-  const procedureHistory = db.prepare(`SELECT record FROM long_history INDEXED BY procedure_history_by_scope
-    WHERE scope=? AND json_extract(record,'$.kind')='procedure' ORDER BY id,version`)
-    .all(scope).map(row => JSON.parse(row.record))
-    .filter(row => row.scope === scope && (destination === LOCAL || ids.has(row.id)) && allowed(row.purposes,destination))
+  const history = db.prepare(`SELECT record FROM long_history INDEXED BY procedure_history_by_scope
+    WHERE scope=? AND json_extract(record,'$.kind')='procedure'
+    ${destination === LOCAL ? '' : 'AND id=? AND version>?'} ORDER BY id,version`)
+  const revisions = destination === LOCAL ? history.all(scope) :
+    procedures.flatMap(({id}) => history.all(scope,id,lastRemoval(db,scope,id)))
+  const procedureHistory = revisions.map(row => JSON.parse(row.record))
+    .filter(row => row.scope === scope && allowed(row.purposes,destination))
     .map(row => procedure(row,destination))
   const versions = new Set(procedureHistory.map(row => JSON.stringify([row.id,row.version])))
   const outcomes = db.prepare(`SELECT id,scope,procedure_id AS procedureId,procedure_version AS procedureVersion,

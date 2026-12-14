@@ -1,0 +1,487 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { bindBeliefPrediction, submitBeliefReceipt } from '../src/bridge/influence.mjs'
+import { listWakeCues, settleWakeCue } from '../src/bridge/prospective.mjs'
+import { inspectMemory } from '../src/organizer/metamemory.mjs'
+import { drainActivity, enqueue, publishActivity, pullBatch } from '../src/organizer/queue.mjs'
+import { replayOnce } from '../src/organizer/replay.mjs'
+import { settings } from '../src/organizer/settings.mjs'
+import { MemorySearch } from '../src/retrieval/index.mjs'
+import { CommitService } from '../src/storage/commit.mjs'
+import { openDatabase, readLong } from '../src/storage/database.mjs'
+import { prospectiveRead } from '../src/storage/initiative.mjs'
+import { LOCAL, CLOUD } from '../src/storage/policy.mjs'
+import { onExit, runScript, sandbox, stdioClient } from './helpers/host-process.mjs'
+
+const scope='proof', procedureId='handover', condition='一号库-早班'
+const procedure={type:'long.put',id:procedureId,expectedVersion:0,kind:'procedure',title:'Handover procedure',
+  data:{conditions:['Verify permission'],parameters:[],steps:['Check request','Transfer'],outwardSteps:[2]}}
+const claim='早班材料齐全时可以按时交接。'
+const iso=n=>new Date(n).toISOString()
+
+function setup(t,options={},priorVersion=false) {
+  const {env}=sandbox(t)
+  Object.assign(env,{MEMORY_SCOPE:scope,PA_INITIATIVE:'1',PA_BELIEFS:'1',PA_BELIEF_INFLUENCE:'1'},options)
+  const identity={...settings(env),sessionId:'owner',authorRole:'owner'}
+  const db=openDatabase(identity.databaseFile)
+  onExit(t,()=>db.close())
+  db.prepare("INSERT INTO session_roles(conversationId,role,scope) VALUES ('owner','owner',?)").run(scope)
+  const service=new CommitService(db,identity)
+  let sequence=0
+  const put=(operations,text,extra={})=>{
+    const source=enqueue(db,{scope,sourceSessionId:'owner',sourceId:'s'+(++sequence),text,authorRole:'owner',
+      originKind:'user_input',purposes:LOCAL|CLOUD,...extra})
+    const {batchId}=pullBatch(db,{scope,consumerId:'org',destination:identity.destination})
+    const result=service.commit({scope,batchId,proposalId:batchId,
+      operations:[operations].flat().map(op=>({...op,sourceIds:[source]}))},'org')
+    assert.equal(result.status,'COMMITTED',JSON.stringify(result))
+    return source
+  }
+  put(procedure,'办理交接前须确认权限。')
+  const search=new MemorySearch(db,identity)
+  if (priorVersion) {
+    const {handle}=search.search({text:'handover'},identity).results[0]
+    const args={handle,runId:'legacy-success'}
+    search.read(args,identity)
+    assert.equal(search.reportOutcome(db,{...args,status:'ok'},identity).status,'OK')
+    put({...procedure,expectedVersion:1},'调整交接程序')
+  }
+  const {handle}=search.search({text:'handover'},identity).results[0]
+  const read=(args={})=>search.read({handle,...args},identity)
+  for (const status of ['failed','ok']) {
+    const runId='initial-'+status
+    read({runId})
+    assert.equal(search.reportOutcome(db,{handle,runId,status},identity).status,'OK')
+  }
+  const review=(mode='idle',now=Date.now())=>replayOnce(db,identity,{mode,now})
+  assert.equal(review().questions,1)
+  const [{cueId}]=listWakeCues(env)
+  const {runs}=prospectiveRead(db,identity,cueId)
+  const belief={claim,applicability:condition,verdict:'consistent',supports:[runs[1].reportId],refutes:[]}
+  assert.equal(settleWakeCue(env,cueId,'done',belief,'owner').beliefSaved,true)
+  const beliefId=read().beliefHint.id
+  const base=Date.now()-3600_000
+  const binding={procedureId,version:priorVersion?2:1,beliefId,condition,expected:'ok'}
+  const bind=(changes={},now=base)=>bindBeliefPrediction(env,{...binding,...changes},{now})
+  const receipt=(id,actual,after,overrides={})=>({receiptId:id,condition,actual,occurredAt:iso(base+after),...overrides})
+  const fact=(value,id=value.receiptId)=>({type:'long.put',kind:'fact',id,expectedVersion:0,title:'交接回单',
+    data:{subject:id,key:'回单',value}})
+  const submit=(factId,now=Date.now())=>submitBeliefReceipt(env,{beliefId,factId,version:1},{now})
+  const issue=(id,actual,after,values={},source={})=>{
+    const value=receipt(id,actual,after,values)
+    put(fact(value,id),JSON.stringify(value),source)
+    return submit(id)
+  }
+  const use=(runId,beliefDecision='applied')=>search.reportUse(db,{handle,runId,beliefId,beliefDecision},identity).status
+  const inspect=()=>inspectMemory(db,identity,{id:procedureId})
+  return {db,env,identity,base,read,use,review,bind,issue,receipt,submit,fact,put,inspect,binding,beliefId,search,handle}
+}
+
+test('a dormant prediction hides its old sample but keeps new ordinary execution failures and successes',t=>{
+  const {db,identity,search,handle,bind,issue,read,review,inspect}=setup(t)
+  bind()
+  issue('A','failed',1)
+  issue('B','failed',2)
+  review()
+  const before=inspect().beliefInfluence
+  assert.equal(before.state,'dormant')
+  assert.equal(read().lastOutcome,null)
+  const execute=(runId,result)=>{
+    read({runId})
+    assert.equal(search.reportUse(db,{handle,runId},identity).status,'OK')
+    assert.equal(search.reportOutcome(db,{handle,runId,...result},identity).status,'OK')
+    review()
+    return read()
+  }
+  const failed=execute('ordinary',{status:'failed',failedStep:1,outwardDone:false})
+  assert.equal(inspect().runs.find(r=>r.runId==='ordinary').outcome.id,3)
+  assert.equal(failed.lastOutcome?.status,'failed')
+  assert.equal(failed.lastOutcome.failedStep,1)
+  assert.equal(failed.recentFailures,1)
+  assert.equal(failed.fallbackVersion,null)
+  assert.equal(failed.beliefHint,undefined)
+  const success=execute('second',{status:'ok'})
+  assert.equal(success.lastOutcome.status,'ok')
+  assert.equal(success.recentFailures,1)
+  assert.deepEqual(inspect().beliefInfluence,before)
+})
+
+test('check-only advice ignores exceptions and selects fallback only from newer runs of a still authorized version',t=>{
+  const {db,identity,search,handle,bind,issue,read,use,review}=setup(t,{},true)
+  bind()
+  issue('different','failed',1)
+  review()
+  read({runId:'special'})
+  assert.equal(use('special','exception'),'OK')
+  assert.equal(search.reportOutcome(db,{handle,runId:'special',status:'failed',outwardDone:false},identity).status,'OK')
+  assert.equal(read().lastOutcome,null)
+  const runId='normal'
+  read({runId})
+  assert.equal(search.reportOutcome(db,{handle,runId,status:'failed',outwardDone:false},identity).status,'OK')
+  const view=read()
+  assert.equal(view.beliefHint.influence,'check')
+  assert.equal(view.recentFailures,1)
+  assert.equal(view.fallbackVersion,null)
+  const {executionHandle}=read({version:1,runId:'verified-v1'})
+  assert.equal(search.reportOutcome(db,{handle:executionHandle,runId:'verified-v1',status:'ok'},identity).status,'OK')
+  assert.equal(read().fallbackVersion,1)
+  assert.equal(read().beliefHint.influenceRevision,1)
+})
+
+test('influence changes only on idle independent retests and old reads cannot survive a full cycle',t=>{
+  const {db,env,read,use,review,bind,issue,inspect}=setup(t)
+  const original=read({runId:'before-binding'})
+  assert.match(original.historyGuide,/历史变更.*read\(\{handle,includeBeliefs:true\}\)/)
+  assert.equal(original.historyGuide,read().historyGuide)
+  assert.equal(bind().status,'OK')
+  assert.equal(use('before-binding'),'STALE_EVIDENCE')
+  assert.equal(read({runId:'old'}).beliefHint.influence,'active')
+  assert.equal(issue('A','failed',100).status,'OK')
+  assert.equal(read().beliefHint.influence,'active')
+  assert.equal(review().influence.advanced,1)
+  assert.equal(use('old'),'STALE_EVIDENCE')
+  const check=read({runId:'check'})
+  assert.equal(check.historyGuide,original.historyGuide)
+  assert.equal(check.beliefHint.influence,'check')
+  assert.equal(check.beliefHint.condition,condition)
+  assert.match(check.beliefHint.reason,/相反/)
+  assert.equal(check.lastOutcome,null)
+  assert.equal(use('check'),'INVALID_INPUT')
+  assert.equal(use('check','checked'),'OK')
+  assert.equal(issue('B','failed',200).status,'OK')
+  assert.equal(review().influence.advanced,1)
+  const quiet=read({runId:'quiet'})
+  assert.equal(quiet.historyGuide,original.historyGuide)
+  assert.equal(read().historyGuide,original.historyGuide)
+  for (const key of ['beliefHint','beliefUseGuide','beliefHistory','beliefInfluence']) assert.equal(quiet[key],undefined)
+  for (const key of ['lastOutcome','recentFailures','fallbackVersion']) assert.equal(quiet[key],null)
+  assert.deepEqual(quiet.record,original.record)
+  assert.doesNotMatch(JSON.stringify(quiet),/早班|回单|暂停/)
+  const detail=read({includeBeliefs:true})
+  assert.equal(detail.historyGuide,undefined)
+  assert.equal(detail.beliefHistory[0].verdict,'consistent')
+  assert.deepEqual(detail.beliefInfluence,inspect().beliefInfluence)
+  assert.equal(detail.beliefInfluence.state,'dormant')
+  assert.deepEqual(detail.beliefInfluence.evidence.map(r=>r.receiptId),['A','B'])
+  assert.match(detail.beliefInfluence.recheck,/独立/)
+  assert.equal(use('quiet'),'READ_REQUIRED')
+  assert.equal(use('old'),'STALE_EVIDENCE')
+  assert.equal(review('sleep',Date.now()+86400_000).status,'IDLE')
+  assert.deepEqual(listWakeCues(env),[])
+  assert.equal(issue('C','ok',300).status,'OK')
+  review()
+  const recovering=read({runId:'recovering'})
+  assert.equal(recovering.beliefHint.influence,'check')
+  assert.match(recovering.beliefHint.reason,/恢复/)
+  assert.equal(use('recovering'),'INVALID_INPUT')
+  assert.equal(issue('D','ok',400).status,'OK')
+  review()
+  assert.equal(read().beliefHint.influence,'active')
+  assert.equal(use('old'),'STALE_EVIDENCE')
+  assert.equal(db.prepare("SELECT count(*) AS n FROM memory_usage WHERE run_id='old' AND stage='used'").get().n,0)
+  assert.equal(read({runId:'old'}).beliefHint.influenceRevision,4)
+  assert.equal(use('old'),'OK')
+  assert.deepEqual(inspect().beliefInfluence.evidence.map(r=>r.state),['check','dormant','check','active'])
+  assert.equal(readLong(db,scope,procedureId).version,1)
+})
+
+test('only original owner receipts with matching conditions and an actual prior business event can advance',t=>{
+  const {base,bind,issue,receipt,submit,fact,put,review,read,inspect}=setup(t)
+  const copied=receipt('old','failed',10)
+  put(fact(copied),JSON.stringify(copied))
+  assert.equal(bind().status,'OK')
+  assert.equal(bind({expected:'failed'}).status,'CONFLICT')
+  assert.equal(bind({version:2}).status,'STALE')
+  assert.equal(bind({state:'dormant'}).status,'INVALID_ARGUMENT')
+  assert.equal(submit('old').reason,'historical')
+  assert.equal(issue('prior','failed',-1).reason,'historical')
+  assert.equal(issue('other','failed',20,{condition:'一号库-晚班'}).reason,'different_condition')
+  assert.equal(issue('exception','failed',21,{exception:true}).reason,'exception')
+  assert.equal(issue('forward','failed',22,{forwarded:true}).reason,'forwarded')
+  assert.equal(issue('future','failed',7200_000).reason,'future')
+  assert.equal(issue('forecast','failed',25,{}, {observedAt:iso(base+24)}).status,'STALE')
+  assert.equal(submit('forecast',base+86400_000).status,'STALE')
+  assert.equal(issue('extra','failed',26,{state:'dormant'}).status,'STALE')
+  assert.equal(issue('quoted','failed',27,{}, {quotes:['旧回顾']}).status,'STALE')
+  assert.equal(issue('agent','failed',28,{}, {originKind:'model_output'}).status,'STALE')
+  assert.equal(issue('madeup','failed',29,{}, {text:'原件未给出结果。'}).status,'STALE')
+  const invalid=receipt('invalid','failed',30,{occurredAt:'2024-02-30T12:00:00Z'})
+  put(fact(invalid),JSON.stringify(invalid))
+  assert.equal(submit('invalid').status,'STALE')
+  const expired=receipt('expired','failed',40)
+  put({...fact(expired),validUntil:iso(base+50)},JSON.stringify(expired))
+  assert.equal(submit('expired').status,'STALE')
+  review('sleep')
+  assert.equal(read().beliefHint.influenceRevision,0)
+  const first=receipt('ref-1','failed',100)
+  put([fact(first,'one'),fact(first,'same-source')],JSON.stringify(first),{observedAt:iso(base+101)})
+  assert.equal(submit('one').status,'OK')
+  assert.equal(submit('same-source').reason,'duplicate')
+  assert.equal(submit('one').reason,'duplicate')
+  assert.equal(issue('copy','failed',110,{receiptId:'REF-1'}).reason,'duplicate')
+  assert.equal(review().influence.advanced,1)
+  assert.equal(issue('late','failed',50,{}, {observedAt:iso(base+120)}).status,'OK')
+  assert.equal(review().influence.advanced,0)
+  assert.equal(bind({},base+140).status,'OK')
+  assert.equal(read().beliefHint.influence,'check')
+  assert.equal(inspect().beliefInfluence.boundAt,iso(base))
+  assert.equal(issue('real','failed',130,{}, {observedAt:iso(base+200)}).status,'OK')
+  assert.equal(review().influence.advanced,1)
+  const detail=inspect().beliefInfluence
+  assert.equal(detail.state,'dormant')
+  assert.deepEqual(detail.evidence.map(x=>x.occurredAt),[iso(base+100),iso(base+130)])
+})
+
+test('idle replay upgrades early prediction tables without writes on read or losing a pending second counterexample',t=>{
+  const {db,bind,issue,review,read,inspect}=setup(t)
+  bind()
+  issue('one','failed',1)
+  review()
+  db.exec('ALTER TABLE memory_predictions DROP COLUMN release_revision')
+  const installed=()=>db.prepare("SELECT 1 FROM pragma_table_info('memory_predictions') WHERE name='release_revision'").get()
+  assert.equal(read({includeBeliefs:true}).beliefInfluence.state,'check')
+  assert.equal(inspect().beliefInfluence.lastRelease,undefined)
+  assert.equal(installed(),undefined)
+  assert.equal(bind().status,'OK')
+  assert.equal(issue('two','failed',2).status,'OK')
+  assert.equal(review().influence.advanced,1)
+  assert.ok(installed())
+  assert.deepEqual(inspect().beliefInfluence.lastRelease.evidence.map(r=>r.receiptId),['one','two'])
+})
+
+test('latest release keeps the exact two decisive originals beyond the evidence window and hides a withdrawn pair',t=>{
+  const {db,bind,read,issue,put,review,inspect}=setup(t)
+  assert.equal(bind().status,'OK')
+  for (let i=1;i<=14;i++) assert.equal(issue('r'+i,i<=4?'failed':'ok',i).status,'OK')
+  assert.equal(review('sleep').influence.advanced,14)
+  const detail=inspect().beliefInfluence
+  assert.equal(detail.state,'active')
+  assert.equal(detail.evidence.length,8)
+  assert.equal(detail.evidence[0].receiptId,'r7')
+  assert.equal(detail.lastRelease.revision,2)
+  assert.deepEqual(detail.lastRelease.evidence.map(r=>r.receiptId),['r1','r2'])
+  assert.equal(read().beliefInfluence,undefined)
+  const before=db.prepare('SELECT total_changes() AS n').get().n
+  for (let i=0;i<5;i++) assert.deepEqual(read({includeBeliefs:true}).beliefInfluence,detail)
+  assert.equal(db.prepare('SELECT total_changes() AS n').get().n,before)
+  put({type:'long.remove',id:'r1',expectedVersion:1},'移除首份回单')
+  assert.equal(read({includeBeliefs:true}).beliefInfluence.lastRelease,undefined)
+  assert.equal(inspect().beliefInfluence.lastRelease,undefined)
+  assert.equal(read().beliefHint.influence,'active')
+  issue('r15','failed',15)
+  issue('r16','failed',16)
+  review()
+  const latest=inspect().beliefInfluence.lastRelease
+  assert.deepEqual(latest.evidence.map(r=>r.receiptId),['r15','r16'])
+  assert.equal(latest.revision,16)
+})
+
+test('replay yields to foreground activity even during publication and is bounded and ordered by actual event time',t=>{
+  const {db,identity,read,issue,review,bind,inspect}=setup(t)
+  bind()
+  for (const n of [4,3,1,2,5,6]) issue('t'+n,n<3?'failed':'ok',n)
+  const activity=active=>publishActivity(identity.databaseFile,scope,'foreground',active,1)
+  activity(true)
+  assert.equal(review().status,'BUSY')
+  activity(false)
+  drainActivity(db,scope)
+  db.function('return_to_task',()=>{activity(true);return 1})
+  db.exec(`CREATE TEMP TRIGGER activity_during_review AFTER UPDATE OF reviewed_at ON memory_prediction_receipts
+    WHEN NEW.revision=2 BEGIN SELECT return_to_task(); END`)
+  assert.equal(review().status,'BUSY')
+  assert.equal(read().beliefHint.influenceRevision,0)
+  assert.equal(inspect().beliefInfluence.lastRelease,undefined)
+  db.exec('DROP TRIGGER activity_during_review')
+  activity(false)
+  drainActivity(db,scope)
+  assert.deepEqual(review().influence,{processed:4,advanced:4})
+  assert.deepEqual(inspect().beliefInfluence.evidence.map(r=>r.receiptId),['t1','t2','t3','t4'])
+  assert.deepEqual(review().influence,{processed:2,advanced:2})
+  assert.equal(review().status,'IDLE')
+  assert.equal(read().beliefHint.influenceRevision,6)
+})
+
+test('a withdrawn counterexample cannot revive advice and stale queued support is never promoted',t=>{
+  const {db,issue,review,bind,read,inspect,put,use}=setup(t)
+  bind()
+  issue('denied','failed',1)
+  issue('closed','failed',2)
+  review()
+  assert.equal(inspect().beliefInfluence.lastRelease.revision,2)
+  put({type:'long.remove',id:'closed',expectedVersion:1},'删除这张回单。')
+  assert.equal(read().beliefHint,undefined)
+  const withdrawn=inspect().beliefInfluence
+  assert.equal(withdrawn.state,'dormant')
+  assert.equal(withdrawn.lastRelease,undefined)
+  assert.doesNotMatch(JSON.stringify(withdrawn),/closed/)
+  issue('stale','ok',3)
+  db.prepare("UPDATE long_records SET purposes=? WHERE id='stale'").run(CLOUD)
+  assert.equal(review().influence.advanced,0)
+  db.prepare("UPDATE long_records SET purposes=? WHERE id='stale'").run(LOCAL|CLOUD)
+  review()
+  assert.equal(read().beliefHint,undefined)
+  issue('renewed','ok',4)
+  review()
+  assert.equal(read().beliefHint.influence,'check')
+  issue('verified','ok',5)
+  review()
+  assert.equal(read({runId:'valid'}).beliefHint.influence,'active')
+  db.prepare("UPDATE long_records SET valid_until='2000-01-01' WHERE id='renewed'").run()
+  assert.equal(read().beliefHint,undefined)
+  assert.equal(use('valid'),'STALE_EVIDENCE')
+  assert.doesNotMatch(JSON.stringify(inspect().beliefInfluence),/renewed/)
+  issue('new1','ok',6)
+  review()
+  assert.equal(read().beliefHint.influence,'check')
+  issue('new2','ok',7)
+  review()
+  assert.equal(read().beliefHint.influence,'active')
+})
+
+test('persistent MCP and maintenance agree on advice, explicit audit and an exception without a new outcome',async t=>{
+  const {env,bind,issue,beliefId,inspect}=setup(t)
+  assert.equal(bind().status,'OK')
+  const client=stdioClient(t,[],env)
+  await client.initialize()
+  const call=(tool,args)=>client.call(tool,args,{'antigravity.google/conversation_id':'owner'})
+  const {handle}=(await call('search',{text:'handover'})).results[0]
+  const use=(runId,beliefDecision)=>call('report_use',{handle,runId,beliefDecision,beliefId})
+  const run=async args=>{
+    const result=await runScript('src/organizer/maintenance.mjs',args,env)
+    assert.equal(result.code,0,result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  const first=await call('read',{handle,runId:'before'})
+  assert.equal(first.beliefHint.influence,'active')
+  await call('read',{handle,runId:'original'})
+  assert.equal((await use('original','applied')).status,'OK')
+  assert.equal((await use('original','applied')).status,'OK')
+  issue('day1','failed',1)
+  assert.equal((await run(['--review','idle'])).influence.advanced,1)
+  assert.equal((await use('before','applied')).status,'STALE_EVIDENCE')
+  const view=await call('read',{handle,runId:'compare'})
+  assert.equal(view.beliefHint.influence,'check')
+  assert.equal(view.beliefHint.condition,condition)
+  assert.match(view.beliefUseGuide,/cost and reversibility.*independently.*checked/)
+  assert.doesNotMatch(view.beliefUseGuide,/applied/)
+  assert.equal((await use('compare','applied')).status,'INVALID_INPUT')
+  assert.equal((await use('compare','exception')).status,'OK')
+  const [exception]=(await run(['--inspect',procedureId,'--run','compare'])).runs
+  assert.equal(exception.beliefUse.beliefDecision,'exception')
+  assert.equal(exception.beliefUse.influenceRevision,1)
+  assert.equal(exception.outcome,null)
+  issue('day2','failed',2)
+  await run(['--review','idle'])
+  const quiet=await call('read',{handle,runId:'today'})
+  assert.deepEqual(quiet.record,first.record)
+  assert.equal(quiet.beliefHint,undefined)
+  assert.equal(quiet.beliefInfluence,undefined)
+  assert.equal(quiet.lastOutcome,null)
+  assert.equal(quiet.recentFailures,null)
+  assert.equal(quiet.fallbackVersion,null)
+  assert.equal((await call('report_use',{handle,runId:'today'})).status,'OK')
+  assert.equal((await call('report_outcome',{handle,runId:'today',status:'failed',failedStep:1,outwardDone:false})).status,'OK')
+  const feedback=await call('read',{handle})
+  assert.equal(feedback.lastOutcome.status,'failed')
+  assert.equal(feedback.recentFailures,1)
+  assert.equal(feedback.beliefHint,undefined)
+  const recall=await call('read',{handle,includeBeliefs:true})
+  assert.deepEqual(recall.lastOutcome,feedback.lastOutcome)
+  assert.equal(recall.recentFailures,1)
+  assert.equal(recall.historyGuide,undefined)
+  assert.equal(quiet.historyGuide,first.historyGuide)
+  assert.match((await call('read',{handle})).historyGuide,/includeBeliefs:true/)
+  assert.equal(recall.beliefInfluence.state,'dormant')
+  assert.equal(recall.beliefInfluence.revision,2)
+  assert.deepEqual(recall.beliefInfluence,(await run(['--inspect',procedureId])).beliefInfluence)
+  assert.deepEqual(recall.beliefInfluence.lastRelease.evidence.map(r=>r.receiptId),['day1','day2'])
+  issue('day3','ok',3)
+  issue('day4','ok',4)
+  await run(['--review','sleep'])
+  assert.equal((await use('before','applied')).status,'STALE_EVIDENCE')
+  assert.equal((await call('read',{handle,runId:'before'})).beliefHint.influence,'active')
+  assert.equal((await use('before','applied')).status,'OK')
+  assert.equal(inspect().beliefInfluence.revision,4)
+  await call('read',{handle,runId:'original'})
+  assert.equal((await use('original','applied')).status,'RUN_CONFLICT')
+  for (const [runId,influenceRevision,status] of [['original',0,'failed'],['before',4,'ok']]) {
+    assert.equal((await call('report_outcome',{handle,runId,status})).status,'OK')
+    const [entry]=(await run(['--inspect',procedureId,'--run',runId])).runs
+    assert.deepEqual(entry.beliefUse,{beliefId,beliefDecision:'applied',influenceRevision})
+    assert.equal(entry.outcome.status,status)
+  }
+})
+
+test('operator and foreground preserve scope, destination, context, switches and pending erasure',t=>{
+  const {db,env,identity,binding,bind,issue,submit,read,inspect,use,review}=setup(t)
+  assert.equal(bind().status,'OK')
+  const {beliefId}=binding
+  issue('first','failed',1)
+  for (const overrides of [{MEMORY_CONTEXT:'elsewhere'},{MEMORY_SCOPE:'other'},{MEMORY_RECIPIENT:'cloud'},
+    {PA_INITIATIVE:'0'},{PA_BELIEFS:'0'},{PA_BELIEF_INFLUENCE:'0'}]) {
+    const changed={...env,...overrides}
+    const other=settings(changed)
+    assert.notEqual(bindBeliefPrediction(changed,binding).status,'OK')
+    assert.notEqual(submitBeliefReceipt(changed,{beliefId,factId:'first',version:1}).status,'OK')
+    assert.equal(inspectMemory(db,other,{id:procedureId}).beliefInfluence,undefined)
+    assert.equal(replayOnce(db,other,{mode:'idle'}).influence,undefined)
+  }
+  assert.equal(read().beliefHint.influence,'active')
+  assert.equal(review().influence.advanced,1)
+  issue('second','failed',2)
+  read({runId:'pending'})
+  const request=enqueue(db,{scope,sourceSessionId:'owner',sourceId:'forget',text:'请忘记交接程序。',
+    authorRole:'owner',originKind:'user_input'})
+  assert.equal(read().status,'MEMORY_PENDING')
+  assert.equal(inspect().status,'MEMORY_PENDING')
+  assert.equal(use('pending','checked'),'MEMORY_PENDING')
+  assert.equal(bind().status,'MEMORY_PENDING')
+  assert.equal(submit('second').status,'MEMORY_PENDING')
+  assert.equal(review().status,'BUSY')
+  const {batchId}=pullBatch(db,{scope,consumerId:'org'})
+  assert.equal(new CommitService(db,identity).commit({scope,batchId,proposalId:batchId,
+    operations:[{type:'long.remove',id:procedureId,expectedVersion:1,sourceIds:[request]}]},'org').status,'COMMITTED')
+  assert.equal(read().status,'INVALID_HANDLE')
+  assert.equal(inspect().status,'NOT_FOUND')
+  assert.equal(submit('second').status,'STALE')
+  assert.equal(review().influence.advanced,0)
+})
+
+test('legacy uses remain unversioned, a negative prediction reverses direction and repeated reads cannot count',t=>{
+  const {db,identity,read,inspect,bind,use,review,issue,put,beliefId}=setup(t)
+  const legacy=read({runId:'legacy'})
+  assert.equal(use('legacy'),'OK')
+  db.exec('ALTER TABLE memory_belief_uses DROP COLUMN influence_revision')
+  const choice=id=>inspect().runs.find(r=>r.runId===id).beliefUse
+  const prior={beliefId,beliefDecision:'applied'}
+  assert.deepEqual(choice('legacy'),prior)
+  assert.equal(bind({expected:'failed'}).status,'OK')
+  read({runId:'new'})
+  assert.equal(use('new'),'OK')
+  assert.deepEqual(choice('new'),{...prior,influenceRevision:0})
+  assert.deepEqual(choice('legacy'),prior)
+  const off={...identity,influence:false}
+  const ordinary=inspectMemory(db,off,{id:procedureId})
+  assert.equal(ordinary.beliefInfluence,undefined)
+  assert.deepEqual(ordinary.runs.find(r=>r.runId==='new').beliefUse,prior)
+  issue('surprise','ok',1)
+  issue('again','ok',2)
+  review()
+  assert.equal(inspect().beliefInfluence.state,'dormant')
+  issue('expected','failed',3)
+  review()
+  for (let i=0;i<4;i++) assert.equal(read().beliefHint.influence,'check')
+  assert.equal(review().status,'IDLE')
+  issue('more','failed',4)
+  review()
+  assert.equal(read().beliefHint.influence,'active')
+  put({...procedure,expectedVersion:1},'更新交接程序。')
+  const search=new MemorySearch(db,identity)
+  const {handle}=search.search({text:'handover'},identity).results[0]
+  const fresh=search.read({handle},identity)
+  assert.equal(fresh.beliefHint,undefined)
+  assert.equal(fresh.historyGuide,legacy.historyGuide)
+  assert.equal(search.read({handle},off).historyGuide,undefined)
+  assert.deepEqual(search.read({handle,includeBeliefs:true},identity).beliefHistory,[])
+  assert.equal(bind().status,'STALE')
+})

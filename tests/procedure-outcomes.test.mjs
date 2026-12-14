@@ -194,7 +194,8 @@ test('stdio reports bind an authenticated session to a live procedure and expose
   assert.deepEqual([(await read(restored)).lastOutcome.outwardDone, (await read(restored)).fallbackVersion], [null, null])
   assert.deepEqual(await read(restored, 3), {status:'NOT_FOUND'})
   await report(restored, {status:'failed', outwardDone:false})
-  assert.equal((await read(restored)).fallbackVersion, 1)
+  assert.equal((await read(restored)).fallbackVersion, null)
+  assert.deepEqual(await read(restored, 1), {status:'NOT_FOUND'})
 })
 
 test('outward evidence is three-state for marked and unmarked procedures', t => {
@@ -238,38 +239,39 @@ test('fallback selects the highest surviving version with a winning count and a 
   const identity = {scope, sessionId:'runner', authorRole:'owner'}
   enqueue(db, {scope, sourceId:'seed', sourceSessionId:'s', authorRole:'owner', text:'checklist'})
   const {batchId,events} = pullBatch(db, {scope, consumerId:'organizer'})
-  const operations = [procedure, {...procedure,expectedVersion:1}, {type:'long.remove',id:procedure.id,expectedVersion:2},
-    {...procedure,expectedVersion:3}]
+  const operations = [procedure, {type:'long.remove',id:procedure.id,expectedVersion:1},
+    ...[2,3,4].map(expectedVersion=>({...procedure,expectedVersion}))]
   assert.equal(new CommitService(db).commit({scope,batchId,proposalId:'p', operations: operations.map(op => ({...op,sourceIds:[events[0].id]}))},'organizer').status, 'COMMITTED')
   const {handle} = search.search({text:procedure.title},identity).results[0]
   const outcome = (version,status) => recordProcedureOutcome(db, {...identity, procedureId:procedure.id,
     procedureVersion:version, status, outwardDone:false})
   const check = expected => {
-    outcome(4,'failed')
+    outcome(5,'failed')
     assert.equal(search.read({handle},identity).fallbackVersion, expected)
   }
-  outcome(3,'ok') // A tombstone stays ineligible even with an imported success.
-  outcome(2,'fallback')
+  outcome(1,'ok') // Successful versions before removal stay ineligible.
+  outcome(2,'ok') // A tombstone stays ineligible even with an imported success.
+  outcome(4,'fallback')
   check(null)
-  outcome(1,'ok')
-  check(1)
-  outcome(2,'ok')
-  check(2)
-  outcome(2,'failed')
-  check(1)
-  outcome(2,'fallback')
-  check(1) // One success and one failure, with a non-failed latest run.
-  outcome(2,'failed')
-  check(1)
-  outcome(2,'ok')
-  outcome(2,'ok')
-  outcome(2,'ok')
-  outcome(2,'failed') // Four successes vs three failures; latest failure disqualifies.
-  check(1)
-  outcome(2,'fallback')
-  check(2)
-  outcome(1,'ok')
-  outcome(1,'failed') // Exactly two successes followed by one failure.
-  outcome(2,'failed')
+  outcome(3,'ok')
+  check(3)
+  outcome(4,'ok')
+  check(4)
+  outcome(4,'failed')
+  check(3)
+  outcome(4,'fallback')
+  check(3) // One success and one failure, with a non-failed latest run.
+  outcome(4,'failed')
+  check(3)
+  outcome(4,'ok')
+  outcome(4,'ok')
+  outcome(4,'ok')
+  outcome(4,'failed') // Four successes vs three failures; latest failure disqualifies.
+  check(3)
+  outcome(4,'fallback')
+  check(4)
+  outcome(3,'ok')
+  outcome(3,'failed') // Exactly two successes followed by one failure.
+  outcome(4,'failed')
   check(null)
 })

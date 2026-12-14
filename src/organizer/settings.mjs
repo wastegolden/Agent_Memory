@@ -29,7 +29,12 @@ export function settings(env = process.env) {
       maxWaitSeconds < batchSeconds) throw new Error('Invalid memory scheduling interval')
   const schedule = {delayMs:batchSeconds*1000,maxWaitMs:maxWaitSeconds*1000}
   const autoStart = dedicated && !!scope && env.MEMORY_ALLOW_CLOUD === '1' && env.MEMORY_AUTOSTART !== '0'
+  const initiative = env.PA_INITIATIVE === '1'
+  const beliefs = initiative && env.PA_BELIEFS === '1'
   return { databaseFile: join(directory, 'memory.sqlite'), mode, capacity, scope, purposes, schedule, autoStart,
+    initiative, beliefs, influence: beliefs && env.PA_BELIEF_INFLUENCE === '1', crossTask: beliefs && env.PA_CROSS_TASK === '1',
+    workSleep: initiative && env.PA_WORK_SLEEP === '1',
+    reviewReuse: beliefs && env.PA_CROSS_TASK==='1' && env.PA_WORK_SLEEP==='1' && env.PA_REVIEW_REUSE==='1',
     destination: recipient === 'local' ? LOCAL : CLOUD, context: env.MEMORY_CONTEXT?.trim() || undefined }
 }
 

@@ -7,6 +7,14 @@ export function allowed(purposes, destination) {
   return Boolean((purposes ?? LOCAL) & destination)
 }
 
+export function visible(record, scope, context, now, destination = LOCAL) {
+  if (!record || record.deleted || record.scope !== scope || !allowed(record.purposes,destination)) return false
+  if (record.kind !== 'fact') return record.kind === 'procedure'
+  return (!record.context || record.context === context)
+    && (!record.validFrom || Date.parse(record.validFrom) <= now)
+    && (!record.validUntil || now < Date.parse(record.validUntil))
+}
+
 export function inheritedPurposes(sources, ...records) {
   return [...sources, ...records].reduce((mask, row) => row ? mask & (row.purposes ?? LOCAL) : mask, allPurposes)
 }

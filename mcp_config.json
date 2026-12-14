@@ -7,9 +7,11 @@
         "short_term_list": { "eager": true },
         "short_term_read": { "eager": true },
         "search": { "eager": true },
+        "knowledge_search": { "eager": false },
         "read": { "eager": true },
-        "report_use": { "eager": false },
-        "report_outcome": { "eager": false }
+        "prospective_read": { "eager": false },
+        "report_use": { "eager": true },
+        "report_outcome": { "eager": true }
       }
     }
   }

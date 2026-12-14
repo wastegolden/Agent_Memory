@@ -249,6 +249,19 @@ export function historyLong(db, scope, id) {
     .all(scope,id).map(row => JSON.parse(row.record))
 }
 
+// A reused ID keeps its version counter. Only local audit can cross a removal.
+export function lastRemoval(db, scope, id) {
+  return db.prepare(`SELECT version FROM long_history WHERE scope=? AND id=?
+    AND json_extract(record,'$.deleted')=1 ORDER BY version DESC LIMIT 1`).get(scope,id)?.version ?? 0
+}
+
+export function activeRevision(db, scope, id, version) {
+  if (!db || version <= lastRemoval(db,scope,id)) return null
+  const row = db.prepare('SELECT record FROM long_history WHERE scope=? AND id=? AND version=?')
+    .get(scope,id,version)
+  return row && JSON.parse(row.record)
+}
+
 // The caller holds BEGIN IMMEDIATE from handle resolution through this insert.
 export function recordProcedureOutcome(db, {scope, procedureId, procedureVersion, status, failedStep = null,
   outwardDone, detail = '', authorRole, sessionId}) {
@@ -258,11 +271,22 @@ export function recordProcedureOutcome(db, {scope, procedureId, procedureVersion
       outwardDone == null ? null : Number(outwardDone), detail, authorRole, sessionId, new Date().toISOString()).lastInsertRowid
 }
 
-export function listProcedureOutcomes(db, scope, id, limit = 3, {role = null,version = null} = {}) {
+export const hasBeliefUses = db => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_belief_uses' AND type='table'").get()
+
+// Use one population for advice, fallback, organizer details and review. Audit and
+// idempotency still consult procedure_outcomes directly, including exceptions.
+export function generalOutcomes(db) {
+  if (!hasBeliefUses(db)) return 'procedure_outcomes'
+  return `(SELECT raw.* FROM procedure_outcomes raw WHERE NOT EXISTS (
+    SELECT 1 FROM memory_usage u JOIN memory_belief_uses b USING(scope,session_id,run_id,memory_id,version)
+    WHERE u.outcome_id=raw.id AND u.stage='outcome' AND b.decision='exception'))`
+}
+
+export function listProcedureOutcomes(db, scope, id, limit = 3, {role = null,version = null,after = 0,afterReportId = 0} = {}) {
   return db.prepare(`SELECT procedure_version AS procedureVersion, status, failed_step AS failedStep,
     outward_done AS outwardDone, detail, author_role AS authorRole, recorded_at AS recordedAt
-    FROM procedure_outcomes WHERE scope=? AND procedure_id=? AND (? IS NULL OR author_role=?)
-      AND (? IS NULL OR procedure_version=?) ORDER BY id DESC LIMIT ?`)
-    .all(scope,id,role,role,version,version,limit)
+    FROM ${generalOutcomes(db)} WHERE scope=? AND procedure_id=? AND procedure_version>? AND (? IS NULL OR author_role=?)
+      AND (? IS NULL OR procedure_version=?) AND id>? ORDER BY id DESC LIMIT ?`)
+    .all(scope,id,after,role,role,version,version,afterReportId,limit)
     .map(row => ({...row,outwardDone:row.outwardDone === null ? null : Boolean(row.outwardDone)}))
 }

@@ -59,7 +59,7 @@ test('v6 upgrade preserves pending leases, source policy and receipts',t=>{
   assert.equal(pullBatch(db,scheduled),null)
 })
 
-test('ordinary work coalesces from the first arrival, yields to active foreground and starts at the maximum wait',t=>{
+test('ordinary work keeps yielding after both maximum wait and the activity review deadline',t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')})
   const db=openDatabase(':memory:')
   t.after(()=>db.close())
@@ -75,6 +75,10 @@ test('ordinary work coalesces from the first arrival, yields to active foregroun
   assert.equal(pull(),null)
   assert.equal(metrics.waiting,'foreground')
   t.mock.timers.tick(300_000)
+  assert.equal(pull(),null)
+  t.mock.timers.tick(600_000)
+  assert.equal(pull(),null)
+  db.prepare('DELETE FROM foreground_activity WHERE conversation_id=?').run('working')
   const b=pull()
   assert.deepEqual(b.events.map(e=>e.sourceId),['one','two'])
   finishBatch(db,b.batchId)
@@ -83,7 +87,7 @@ test('ordinary work coalesces from the first arrival, yields to active foregroun
   assert.equal(pull().events[0].sourceId,'three')
 })
 
-test('only direct owner requests jump a long queue and keep priority on retry, without preempting a lease',t=>{
+test('direct corrections precede remember retries and only direct owner input has priority',t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')})
   const db=openDatabase(':memory:')
   t.after(()=>db.close())
@@ -102,12 +106,12 @@ test('only direct owner requests jump a long queue and keep priority on retry, w
   assert.equal(pullBatch(db,scheduled),null)
   t.mock.timers.tick(30_000)
   enqueue(db,{...event,sourceId:'correction',text:'更正月报主题'})
-  const retry=pullBatch(db,scheduled)
-  assert.equal(retry.events[0].id,id)
-  finishBatch(db,retry.batchId)
   const second=pullBatch(db,scheduled)
   assert.equal(second.events[0].sourceId,'correction')
   finishBatch(db,second.batchId)
+  const retry=pullBatch(db,scheduled)
+  assert.equal(retry.events[0].id,id)
+  finishBatch(db,retry.batchId)
   enqueue(db,{...event,sourceId:'forget',text:'Please forget this rule'})
   assert.equal(pullBatch(db,scheduled).events[0].sourceId,'forget')
 })
@@ -200,7 +204,7 @@ function fakeAgy(t) {
         const {event,message:{content}}=JSON.parse(line)
         if(event!=='user'||/local-only|private-source|private-scope/.test(content))process.exit(1)
         if(content==='disconnect')process.exit(2)
-        if(content==='stall')continue
+        if(content==='stall'||content.includes('pause-fixture'))continue
         if(content==='tool')console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool'}}))
         const result={status:'SUCCESS',conversation_id,response:JSON.stringify({operations:[],count:++count})}
         if(content==='fail')result.status='ERROR'
@@ -264,4 +268,20 @@ test('agy daemon ignores ungranted evidence, redacts the scope and submits a che
   assert.equal(starts.length,1)
   assert.equal(db.prepare('SELECT count(*) n FROM receipts').get().n,1)
   assert.deepEqual(db.prepare('SELECT done FROM memory_queue ORDER BY id').all().map(x=>x.done),[0,1])
+})
+
+test('the serial agy slot yields a stalled reply when a priority request takes its lease',async t=>{
+  const starts=fakeAgy(t)
+  const {dir,env}=sandbox(t)
+  const db=openDatabase(join(dir,'memory.sqlite'))
+  onExit(t,()=>db.close())
+  const post=(sourceId,text)=>enqueue(db,{...event,sourceId,text,purposes:LOCAL|CLOUD})
+  post('old','pause-fixture')
+  const work=runDaemon({env:{...env,...agy},once:true,signal:AbortSignal.timeout(8000)})
+  assert.equal(starts.length,1)
+  post('new','更正西门的开放时间')
+  const result=await work
+  assert.equal(result.scopes[0].waiting,'yielded')
+  assert.equal(db.prepare("SELECT retry_count FROM memory_queue WHERE sourceId='old'").get().retry_count,0)
+  assert.equal(pullBatch(db,scheduled).events[0].sourceId,'new')
 })

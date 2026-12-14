@@ -5,6 +5,7 @@ import { isPublicTitle } from '../retrieval/terms.mjs'
 import { LOCAL, RSI, publicId } from '../storage/policy.mjs'
 import { openDatabase } from '../storage/database.mjs'
 import { bridgeOptions, bridgeTarget } from './options.mjs'
+import { memoryPending } from '../organizer/queue.mjs'
 
 export function exportPromotions(options) {
   const purpose = options.purpose ?? 'local'
@@ -14,6 +15,7 @@ export function exportPromotions(options) {
   const db = openDatabase(databaseFile, {readOnly: true})
   try {
     db.exec('BEGIN')
+    if (memoryPending(db,scope)) throw Error('MEMORY_PENDING')
     const {list_rev, long_rev} = db.prepare(`SELECT
       coalesce((SELECT rev FROM list_revisions WHERE scope=?),0) AS list_rev,
       coalesce((SELECT rev FROM long_revisions WHERE scope=?),0) AS long_rev`).get(scope, scope)

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { openDatabase, listShort } from '../storage/database.mjs'
-import { captureStop } from '../organizer/queue.mjs'
+import { captureStop, drainActivity, hasNewRequest, memoryPending, publishActivity, workPending } from '../organizer/queue.mjs'
 import { settings, scopeForSession } from '../organizer/settings.mjs'
 import { noCaptureMarker, session } from './sessions.mjs'
 import { publicId, LOCAL } from '../storage/policy.mjs'
@@ -34,13 +34,20 @@ function handleHook(db, config, input, event) {
     current = session(db,id)
   }
   if (event === 'stop') return stop(db, config, input, current)
-  if (event === 'pre' && config.mode === 'daemon' && config.schedule.maxWaitMs > config.schedule.delayMs &&
-      !input.parentConversationId && !input.agentName && !input.subagentDescriptor && !current.no_capture &&
-      current.role !== 'organizer') {
-    db.prepare('INSERT OR REPLACE INTO foreground_activity VALUES(?,?,?)')
-      .run(id,current.scope,Date.now()+config.schedule.maxWaitMs)
-  }
   if (current.role === 'organizer' || (event === 'start' && current.seen_rev >= 0)) return {}
+  // Publish a byte boundary only for explicit owner updates. Do not signal a
+  // foreground Stop. Repeated PreInvocation and Stop share one source cursor.
+  const work=config.workSleep && event==='pre' && current.role==='owner' && !current.no_capture &&
+    !input.parentConversationId && !input.agentName && !input.subagentDescriptor && (!root || root===id) &&
+    current.scope===config.scope && process.env.PA_INITIATIVE_SILENT!=='1' && !existsSync(noCaptureMarker(config.databaseFile,id))
+  if(work && typeof input.transcriptPath==='string' && input.transcriptPath &&
+      hasNewRequest(db,current.scope,id,input.transcriptPath.replace(/^~[\\/]/,()=>homedir()+'/'),true)){
+    stop(db,config,input,current)
+    config.workCaptured=true
+  }
+  if (memoryPending(db,current.scope)) return inject('Memory update pending. Do not rely on previously recalled information until the request is resolved.')
+  if(work && workPending(db,current.scope,config.destination))
+    return inject('A work update is pending. Follow the latest direct instructions. Re-read affected records with work_read before relying on stored values.')
   const resume = input.compacted === true || input.resumed === true
   // Both revision counters, the directory and its change log share one read snapshot.
   db.exec('BEGIN')
@@ -122,6 +129,7 @@ function stop(dbOrFile, config, input, binding) {
       (!input.rootConversationId || input.rootConversationId === input.conversationId)
     captureStop(dbOrFile, { sourceSessionId:input.conversationId, authorRole:owner ? 'owner' : 'worker',
       scope: binding?.scope ?? scopeForSession(config, input.workspacePaths ?? [], input.conversationId),
+      silent:config.initiative && process.env.PA_INITIATIVE_SILENT === '1',
       transcriptPath:path,unbound:!binding,purposes:binding?.scope === config.scope ? config.purposes : LOCAL })
   }
   return {}
@@ -137,16 +145,31 @@ async function run() {
   const event = args.length === 0 ? inferred : args.length === 2 && args[0] === '--event' ? args[1] : undefined
   if (!['start','pre','stop'].includes(event)) throw new Error('Invalid hook event')
   const config = settings()
+  const id = input.conversationId
+  const track = typeof id==='string' && id && config.mode==='daemon' &&
+    (process.env.MEMORY_API_STYLE==='agy' || config.schedule.maxWaitMs>config.schedule.delayMs) &&
+    !input.parentConversationId && !input.agentName && !input.subagentDescriptor &&
+    !existsSync(noCaptureMarker(config.databaseFile,id))
+  const activity = (db,active) => {
+    const binding = db && session(db,id)
+    if (binding?.no_capture || binding?.role==='organizer') return
+    const scope = binding?.scope ?? scopeForSession(config,input.workspacePaths ?? [],id)
+    const root = input.rootConversationId ?? process.env.MEMORY_ROOT_CONVERSATION_ID
+    const owner = root===id || (!root && binding?.role==='owner')
+    const hold = active && owner && typeof input.transcriptPath==='string' && input.transcriptPath &&
+      hasNewRequest(db,scope,id,input.transcriptPath.replace(/^~[\\/]/,()=>homedir()+'/'))
+    publishActivity(config.databaseFile,scope,id,active,config.schedule.maxWaitMs,Boolean(hold))
+    if (db) drainActivity(db,scope)
+  }
   let db, handled = false
   try {
     db = openDatabase(config.databaseFile, { busyTimeout: 25 })
+    if (track && event==='pre') activity(db,true)
     const result = handleHook(db, config, input, event)
     handled = true
     // Publish Stop with its original authority before competing for a write lock.
-    if (event === 'stop' && input.conversationId && config.mode === 'daemon' &&
-        config.schedule.maxWaitMs > config.schedule.delayMs)
-      db.prepare('DELETE FROM foreground_activity WHERE conversation_id=?').run(input.conversationId)
-    if (config.autoStart && (event === 'start' || event === 'stop') &&
+    if (track && event==='stop') activity(db,input.fullyIdle===false)
+    if (config.autoStart && (event === 'start' || event === 'stop' || config.workCaptured) &&
         !db.prepare('SELECT 1 FROM organizer_daemons WHERE scope=? AND active_until>?').get(config.scope,Date.now())) {
       const daemon = fileURLToPath(new URL('../organizer/daemon.mjs',import.meta.url))
       const child = spawn(process.execPath,[daemon,'--auto'],{detached:true,windowsHide:true,stdio:'ignore'})
@@ -157,7 +180,9 @@ async function run() {
   } catch (error) {
     if ((error.errcode & 255) !== 5) throw error
     // If even the database could not open, preserve the boundary at worker authority.
-    return !handled && event === 'stop' ? stop(config.databaseFile, config, input, null) : {}
+    if (!handled && event==='stop') stop(config.databaseFile,config,input,null)
+    if (!db && track && event!=='start') activity(null,event==='pre' || input.fullyIdle===false)
+    return {}
   } finally {
     db?.close()
   }

@@ -30,10 +30,10 @@ async function hook(env, payload, event) {
   return JSON.parse(child.stdout)
 }
 
-test('plugin declares only reader tools eager; explicit hook events override payload inference and fail open', async t => {
+test('plugin preloads reader tools, report_use and report_outcome; explicit hook events override payload inference and fail open', async t => {
   const config = JSON.parse(readFileSync(new URL('../mcp_config.json', import.meta.url)))
   assert.deepEqual(Object.entries(config.mcpServers.memory.tools).filter(([, tool]) => tool.eager)
-    .map(([name]) => name).sort(), [...mainTools].sort())
+    .map(([name]) => name).sort(), [...mainTools, 'report_use', 'report_outcome'].sort())
   const hooks = JSON.parse(readFileSync(new URL('../hooks.json', import.meta.url)))['agent-memory']
   for (const [key, event] of Object.entries({SessionStart:'start', PreInvocation:'pre', Stop:'stop'}))
     assert.deepEqual(hooks[key].map(x => x.command), ['node ./src/antigravity/hook.mjs --event ' + event])
